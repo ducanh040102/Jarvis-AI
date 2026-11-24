@@ -1,0 +1,36 @@
+Mở trình duyệt Chrome cho tôi.
+Mở Visual Studio Code trong thư mục dự án.
+Đặt âm lượng hệ thống xuống ba mươi phần trăm.
+Giảm âm lượng của Discord xuống một nửa.
+Tắt tiếng loa ngoài.
+Bật lại tiếng của Spotify.
+Kiểm tra nhiệt độ GPU giúp tôi.
+CPU đang chạy bao nhiêu phần trăm?
+Bộ nhớ RAM còn trống bao nhiêu?
+Mở thư mục tải xuống.
+Tìm tài liệu về Vulkan trên GitHub.
+Mở GitHub trong Firefox.
+Cho tôi xem đồng hồ hệ thống.
+Đặt bộ hẹn giờ trong năm phút.
+Tắt hẹn giờ vừa đặt.
+Mở Notepad và tạo một ghi chú mới.
+Chuyển sang cửa sổ Discord.
+Mở Windows Settings phần âm thanh.
+Cho tôi biết ổ D còn trống bao nhiêu.
+Mở Task Manager giúp tôi.
+Chuyển âm thanh sang tai nghe Bluetooth.
+Có bao nhiêu ứng dụng đang mở?
+Tóm tắt lại việc tôi vừa yêu cầu.
+Mở trình duyệt Edge và chuyển sang tab mới.
+Khi tôi chơi game thì giảm âm lượng nhạc xuống.
+Kiểm tra phiên bản Python đang dùng.
+Cho tôi biết GPU có bao nhiêu VRAM.
+Mở YouTube và tìm nhạc lofi.
+Dừng phát nhạc hộ tôi.
+Tăng âm lượng lên bốn mươi lăm phần trăm.
+Mở file cấu hình của dự án Jarvis.
+Tôi muốn tìm hiểu cách dùng whisper.cpp.
+Máy này có kết nối Wi-Fi không?
+Mở thư mục chứa ảnh chụp màn hình.
+Đọc lại câu trả lời vừa rồi.
+Chuyển sang chế độ nhấn để nói.

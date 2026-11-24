@@ -1,0 +1,31 @@
+[package]
+name = "jarvis-desktop"
+version = "0.1.0"
+edition = "2021"
+default-run = "jarvis-desktop"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+eventsource-stream = "0.2"
+futures-util = "0.3"
+getrandom = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sysinfo = "0.37"
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
+tempfile = "3"
+tokio = { version = "1", features = ["sync", "time", "process", "io-util"] }
+windows = { version = "0.61", features = [
+  "Win32_Foundation", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints",
+  "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant",
+  "Win32_Storage_FileSystem",
+  "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"
+] }
+zip = { version = "4", default-features = false, features = ["deflate"] }

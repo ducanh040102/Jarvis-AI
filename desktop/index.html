@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Jarvis Desktop</title>
+  <script type="module" src="/src/main.ts"></script>
+</head>
+<body>
+  <div class="layout">
+    <aside class="rail">
+      <div class="brand">Jarvis</div>
+      <nav aria-label="Điều hướng">
+        <button type="button" id="new" class="nav-row"><span class="icon" aria-hidden="true">&#xE70F;</span>Trò chuyện mới</button>
+        <span class="nav-caption" id="workspace-caption">Workspace</span>
+        <button type="button" id="workspace" class="nav-row" popovertarget="workspace-menu" aria-labelledby="workspace-caption workspace-name-current">
+          <span class="icon" aria-hidden="true">&#xE8B7;</span>
+          <span class="row-title" id="workspace-name-current">Mặc định</span>
+          <span class="icon chevron" aria-hidden="true">&#xE70D;</span>
+        </button>
+        <div id="workspace-menu" class="command-menu" popover>
+          <div class="menu-caption">Chuyển workspace</div>
+          <div id="workspace-items" class="menu-items"></div>
+          <div class="menu-divider"></div>
+          <button type="button" id="create-workspace" class="nav-row"><span class="icon" aria-hidden="true">&#xE710;</span>Tạo workspace</button>
+        </div>
+      </nav>
+      <section class="history" aria-labelledby="history-label">
+        <h2 id="history-label">Cuộc trò chuyện</h2>
+        <ul id="session-list"></ul>
+        <p class="status" id="session-status" role="status"></p>
+      </section>
+      <div class="rail-footer">
+        <button type="button" id="show-settings" class="nav-row"><span class="icon" aria-hidden="true">&#xE713;</span>Cài đặt</button>
+        <div class="mode"><span aria-hidden="true"></span><div id="mode">Đang tải cấu hình</div></div>
+      </div>
+    </aside>
+    <main>
+      <section id="chat" class="chat">
+        <header class="chat-header">
+          <h1 id="chat-title">Trò chuyện</h1>
+          <button type="button" id="session-actions" class="icon-button" popovertarget="session-menu"
+                  aria-label="Tùy chọn cuộc trò chuyện" title="Tùy chọn cuộc trò chuyện"><span class="icon" aria-hidden="true">&#xE712;</span></button>
+          <div id="session-menu" class="command-menu" popover>
+            <button type="button" id="rename-session" class="nav-row"><span class="icon" aria-hidden="true">&#xE70F;</span>Đổi tên</button>
+            <button type="button" id="delete-session" class="nav-row danger"><span class="icon" aria-hidden="true">&#xE74D;</span>Xóa cuộc trò chuyện</button>
+          </div>
+        </header>
+        <div id="messages" role="log" aria-label="Hội thoại" aria-relevant="additions text">
+          <div id="welcome">
+            <img src="/src-tauri/icons/icon.png" width="44" height="44" alt="">
+            <h2>Bạn cần Jarvis làm gì?</h2>
+            <button id="example" class="secondary">Kiểm tra CPU và RAM</button>
+          </div>
+        </div>
+        <form id="composer">
+          <label class="sr" for="prompt">Tin nhắn</label>
+          <textarea id="prompt" rows="2" maxlength="8000" placeholder="Nhắn cho Jarvis…"></textarea>
+          <div class="composer-footer">
+            <button type="button" id="attach" class="icon-button" aria-label="Đính kèm tệp" title="Đính kèm tệp"><span class="icon" aria-hidden="true">&#xE723;</span></button>
+            <button type="button" id="clear-attachment" class="secondary" hidden></button>
+            <button id="send" class="primary icon-button" aria-label="Gửi" title="Gửi"><span class="icon" aria-hidden="true">&#xE74A;</span></button>
+          </div>
+        </form>
+        <p class="status" id="chat-status" role="status"></p>
+      </section>
+      <section id="settings" hidden>
+        <header><h1>Cài đặt</h1><button type="button" class="secondary" id="show-chat">Về trò chuyện</button></header>
+        <fieldset id="themes">
+          <legend>Chủ đề</legend>
+          <div class="segments theme-options">
+            <label><input type="radio" name="theme" value="light"><span class="theme-swatch swatch-light" aria-hidden="true"></span>Sáng</label>
+            <label><input type="radio" name="theme" value="dark" checked><span class="theme-swatch swatch-dark" aria-hidden="true"></span>Tối</label>
+            <label><input type="radio" name="theme" value="hologram"><span class="theme-swatch swatch-hologram" aria-hidden="true"></span>Hologram</label>
+          </div>
+          <p id="theme-status" class="status" role="status"></p>
+        </fieldset>
+        <form id="workspace-profile">
+          <fieldset>
+            <legend id="workspace-legend">Workspace</legend>
+            <label for="model">Model ID mặc định</label><input id="model" autocomplete="off" maxlength="512">
+            <label for="rules">Rules</label><textarea id="rules" rows="4" maxlength="24000"></textarea>
+            <p class="hint">Rules, skill đã bật và tệp đính kèm được gửi cùng lượt chat tới model đang dùng.</p>
+          </fieldset>
+          <fieldset>
+            <legend>Công cụ Windows</legend>
+            <div id="tools"></div>
+            <label for="app-name">Tên ứng dụng được phép mở</label>
+            <div class="actions"><input id="app-name" maxlength="80" placeholder="Ví dụ Notepad"><button type="button" id="pick-app" class="secondary">Chọn tệp .exe</button></div>
+            <ul id="apps" class="resource-list" aria-label="Danh sách ứng dụng được phép"></ul>
+          </fieldset>
+          <button class="primary">Lưu cấu hình workspace</button>
+        </form>
+        <fieldset id="workspace-resources">
+          <legend>Thư mục và skills</legend>
+          <p class="hint">Chỉ có thể đính kèm tệp văn bản từ thư mục được cấp quyền. Skill được nhập từ thư mục chứa SKILL.md.</p>
+          <div class="actions">
+            <button type="button" id="grant-folder" class="secondary">Cấp quyền thư mục</button>
+            <button type="button" id="import-skill" class="secondary">Nhập skill</button>
+          </div>
+          <ul id="folders" class="resource-list" aria-label="Thư mục được cấp quyền"></ul>
+          <ul id="skills" class="resource-list" aria-label="Skills của workspace"></ul>
+        </fieldset>
+        <p id="workspace-status" class="status" role="status"></p>
+        <form id="profile">
+          <fieldset>
+            <legend>Kết nối chung</legend>
+            <label for="base-url">Base URL</label><input id="base-url" type="url" placeholder="https://api.example.com/v1">
+            <label for="api-key">API key</label><input id="api-key" type="password" autocomplete="new-password">
+            <p id="key-status" class="hint"></p>
+            <p class="hint">Endpoint đã lưu nhận nội dung chat, lịch sử phiên và kết quả công cụ liên quan.</p>
+            <div class="actions"><button type="button" id="test-cloud" class="secondary">Thử kết nối đã lưu</button><button type="button" id="delete-key" class="secondary">Xóa API key</button></div>
+          </fieldset>
+          <fieldset>
+            <legend>Qwen3.5 4B</legend>
+            <label class="check"><input id="fallback" type="checkbox">Dùng dự phòng khi cloud lỗi</label>
+            <label class="check"><input id="local-only" type="checkbox">Chỉ dùng Qwen cục bộ</label>
+            <span class="field-label" id="backend-label">Backend</span>
+            <div id="backend" class="segments" role="group" aria-labelledby="backend-label">
+              <label><input type="radio" name="backend" value="auto" checked>Tự động</label>
+              <label><input type="radio" name="backend" value="cpu">CPU</label>
+              <label><input type="radio" name="backend" value="vulkan">Vulkan</label>
+            </div>
+            <p id="local-status" class="hint"></p>
+            <div class="actions"><button type="button" id="install" class="secondary">Tải Qwen</button><button type="button" id="import" class="secondary">Chọn tệp GGUF</button><button type="button" id="test-local" class="secondary">Thử Qwen</button><button type="button" id="remove" class="secondary">Gỡ gói</button></div>
+          </fieldset>
+          <fieldset>
+            <legend>Khay hệ thống</legend>
+            <label class="check"><input id="background" type="checkbox">Thu về khay khi đóng cửa sổ</label>
+            <label class="check"><input id="autostart" type="checkbox">Khởi động cùng Windows</label>
+          </fieldset>
+          <div class="save-bar">
+            <button class="primary">Lưu cài đặt</button><button type="button" id="audit" class="secondary">Xuất nhật ký</button>
+            <p class="status" id="settings-status" role="status"></p>
+          </div>
+        </form>
+      </section>
+    </main>
+  </div>
+  <dialog id="workspace-dialog" aria-labelledby="workspace-dialog-title">
+    <form id="workspace-dialog-form" method="dialog">
+      <h2 id="workspace-dialog-title">Tạo workspace</h2>
+      <label for="workspace-name">Tên workspace</label>
+      <input id="workspace-name" maxlength="80" required>
+      <div class="actions">
+        <button type="button" id="cancel-workspace" class="secondary">Hủy</button>
+        <button class="primary">Tạo</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="session-dialog" aria-labelledby="session-dialog-title">
+    <form id="session-dialog-form">
+      <h2 id="session-dialog-title"></h2>
+      <div id="rename-field">
+        <label for="session-title">Tên cuộc trò chuyện</label>
+        <input id="session-title" maxlength="80">
+      </div>
+      <p id="delete-warning">Lịch sử của cuộc trò chuyện này sẽ bị xóa.</p>
+      <div class="actions">
+        <button type="button" class="secondary" id="cancel-session-edit">Hủy</button>
+        <button type="submit" class="primary" id="confirm-session-edit"></button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
