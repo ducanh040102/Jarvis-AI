@@ -7,7 +7,12 @@
   <script type="module" src="/src/main.ts"></script>
 </head>
 <body>
-  <div class="layout">
+  <div id="overlay-bar" class="overlay-bar" hidden role="status" aria-live="polite">
+    <span id="overlay-dot" class="overlay-dot" aria-hidden="true"></span>
+    <strong class="overlay-brand">Jarvis</strong>
+    <span id="overlay-detail" class="overlay-detail">Đang nghe…</span>
+  </div>
+  <div id="app-shell" class="layout">
     <aside class="rail">
       <div class="brand">Jarvis</div>
       <nav aria-label="Điều hướng">
@@ -23,6 +28,7 @@
           <div id="workspace-items" class="menu-items"></div>
           <div class="menu-divider"></div>
           <button type="button" id="create-workspace" class="nav-row"><span class="icon" aria-hidden="true">&#xE710;</span>Tạo workspace</button>
+          <button type="button" id="create-presets" class="nav-row"><span class="icon" aria-hidden="true">&#xE734;</span>Tạo mẫu Làm việc &amp; Giải trí</button>
         </div>
       </nav>
       <section class="history" aria-labelledby="history-label">
@@ -39,8 +45,11 @@
       <section id="chat" class="chat">
         <header class="chat-header">
           <h1 id="chat-title">Trò chuyện</h1>
-          <button type="button" id="session-actions" class="icon-button" popovertarget="session-menu"
-                  aria-label="Tùy chọn cuộc trò chuyện" title="Tùy chọn cuộc trò chuyện"><span class="icon" aria-hidden="true">&#xE712;</span></button>
+          <div class="header-controls">
+            <select id="quick-persona" class="persona-pill" aria-label="Chọn nhanh tính cách Jarvis" title="Đổi nhanh tính cách trò chuyện của Jarvis"></select>
+            <button type="button" id="session-actions" class="icon-button" popovertarget="session-menu"
+                    aria-label="Tùy chọn cuộc trò chuyện" title="Tùy chọn cuộc trò chuyện"><span class="icon" aria-hidden="true">&#xE712;</span></button>
+          </div>
           <div id="session-menu" class="command-menu" popover>
             <button type="button" id="rename-session" class="nav-row"><span class="icon" aria-hidden="true">&#xE70F;</span>Đổi tên</button>
             <button type="button" id="delete-session" class="nav-row danger"><span class="icon" aria-hidden="true">&#xE74D;</span>Xóa cuộc trò chuyện</button>
@@ -50,14 +59,17 @@
           <div id="welcome">
             <img src="/src-tauri/icons/icon.png" width="44" height="44" alt="">
             <h2>Bạn cần Jarvis làm gì?</h2>
-            <button id="example" class="secondary">Kiểm tra CPU và RAM</button>
+            <button id="example" class="secondary">Kiểm tra CPU, RAM và GPU</button>
           </div>
         </div>
         <form id="composer">
           <label class="sr" for="prompt">Tin nhắn</label>
-          <textarea id="prompt" rows="2" maxlength="8000" placeholder="Nhắn cho Jarvis…"></textarea>
+          <textarea id="prompt" rows="2" maxlength="8000" placeholder="Nhắn hoặc nhấn phím tắt để nói với Jarvis…"></textarea>
           <div class="composer-footer">
             <button type="button" id="attach" class="icon-button" aria-label="Đính kèm tệp" title="Đính kèm tệp"><span class="icon" aria-hidden="true">&#xE723;</span></button>
+            <button type="button" id="mic-btn" class="icon-button" aria-label="Nhấn để nói" title="Nhấn để nói"><span class="icon" aria-hidden="true">&#xE720;</span></button>
+            <button type="button" id="stop-turn" class="secondary danger-fill" hidden title="Dừng ngay lượt thực thi đa bước đang chạy">Dừng ngay</button>
+            <button type="button" id="stop-voice" class="secondary danger" hidden>Dừng âm thanh</button>
             <button type="button" id="clear-attachment" class="secondary" hidden></button>
             <button id="send" class="primary icon-button" aria-label="Gửi" title="Gửi"><span class="icon" aria-hidden="true">&#xE74A;</span></button>
           </div>
@@ -75,44 +87,294 @@
           </div>
           <p id="theme-status" class="status" role="status"></p>
         </fieldset>
-        <form id="workspace-profile">
-          <fieldset>
-            <legend id="workspace-legend">Workspace</legend>
-            <label for="model">Model ID mặc định</label><input id="model" autocomplete="off" maxlength="512">
-            <label for="rules">Rules</label><textarea id="rules" rows="4" maxlength="24000"></textarea>
-            <p class="hint">Rules, skill đã bật và tệp đính kèm được gửi cùng lượt chat tới model đang dùng.</p>
-          </fieldset>
-          <fieldset>
-            <legend>Công cụ Windows</legend>
-            <div id="tools"></div>
-            <label for="app-name">Tên ứng dụng được phép mở</label>
-            <div class="actions"><input id="app-name" maxlength="80" placeholder="Ví dụ Notepad"><button type="button" id="pick-app" class="secondary">Chọn tệp .exe</button></div>
-            <ul id="apps" class="resource-list" aria-label="Danh sách ứng dụng được phép"></ul>
-          </fieldset>
-          <button class="primary">Lưu cấu hình workspace</button>
-        </form>
-        <fieldset id="workspace-resources">
-          <legend>Thư mục và skills</legend>
-          <p class="hint">Chỉ có thể đính kèm tệp văn bản từ thư mục được cấp quyền. Skill được nhập từ thư mục chứa SKILL.md.</p>
-          <div class="actions">
-            <button type="button" id="grant-folder" class="secondary">Cấp quyền thư mục</button>
-            <button type="button" id="import-skill" class="secondary">Nhập skill</button>
-          </div>
-          <ul id="folders" class="resource-list" aria-label="Thư mục được cấp quyền"></ul>
-          <ul id="skills" class="resource-list" aria-label="Skills của workspace"></ul>
-        </fieldset>
-        <p id="workspace-status" class="status" role="status"></p>
         <form id="profile">
           <fieldset>
-            <legend>Kết nối chung</legend>
-            <label for="base-url">Base URL</label><input id="base-url" type="url" placeholder="https://api.example.com/v1">
-            <label for="api-key">API key</label><input id="api-key" type="password" autocomplete="new-password">
+            <legend>Kết nối AI Cloud</legend>
+            <label for="base-url">Base URL</label>
+            <input id="base-url" type="url" placeholder="https://api.example.com/v1">
+            <label for="api-key">API key</label>
+            <input id="api-key" type="password" autocomplete="new-password" placeholder="Nhập khóa mới hoặc để trống nếu đã lưu">
             <p id="key-status" class="hint"></p>
+            <label for="model">Model ID (áp dụng cho workspace <span id="workspace-legend">Mặc định</span>)</label>
+            <div class="actions">
+              <input id="model" list="cloud-models" autocomplete="off" maxlength="512" placeholder="Nhập hoặc bấm Tải danh sách model">
+              <button type="button" id="fetch-models" class="secondary">Tải danh sách model</button>
+            </div>
+            <datalist id="cloud-models"></datalist>
+            <select id="model-picker" aria-label="Chọn nhanh model từ danh sách" hidden></select>
+            <label for="reasoning-effort">Mức suy luận (Reasoning Effort — tùy model hỗ trợ)</label>
+            <select id="reasoning-effort">
+              <option value="">Mặc định của model</option>
+              <option value="low">Nhanh / Thấp (Low)</option>
+              <option value="medium">Cân bằng (Medium)</option>
+              <option value="high">Chuyên sâu (High)</option>
+            </select>
+            <div class="actions">
+              <button type="button" id="test-cloud" class="secondary">Lưu &amp; Thử kết nối Cloud</button>
+              <button type="button" id="delete-key" class="secondary">Xóa API key</button>
+            </div>
             <p class="hint">Endpoint đã lưu nhận nội dung chat, lịch sử phiên và kết quả công cụ liên quan.</p>
-            <div class="actions"><button type="button" id="test-cloud" class="secondary">Thử kết nối đã lưu</button><button type="button" id="delete-key" class="secondary">Xóa API key</button></div>
+          </fieldset>
+          <fieldset id="jarvis-persona">
+            <legend>Tính cách đối thoại &amp; Bộ nhớ dài hạn</legend>
+            <label for="persona-preset">Tính cách chủ đạo của Jarvis</label>
+            <select id="persona-preset"></select>
+            <p id="persona-desc" class="hint"></p>
+            <div class="grid-two">
+              <div>
+                <label for="user-title">Cách xưng hô với bạn</label>
+                <input id="user-title" maxlength="40" placeholder="Ví dụ: bạn, Sếp, Anh, Minh…">
+              </div>
+              <div>
+                <label for="game-recorder">Trình quay màn hình khi chơi game</label>
+                <select id="game-recorder">
+                  <option value="gamebar">Xbox Game Bar (Win+Alt+G / Win+Alt+R)</option>
+                  <option value="adrenalin">AMD Software Adrenalin (Ctrl+Shift+S / E)</option>
+                  <option value="obs">OBS Studio (mở / chuyển cửa sổ)</option>
+                </select>
+              </div>
+            </div>
+            <label for="persona-note">Ghi chú phong cách riêng (bổ sung hoặc dùng cho chế độ Tự định nghĩa)</label>
+            <textarea id="persona-note" rows="2" maxlength="1200" placeholder="Ví dụ: Hỏi thăm nhẹ nhàng khi tôi làm khuya, pha chút hài hước công nghệ…"></textarea>
+            <label class="check"><input id="auto-memory" type="checkbox" checked>Tự động học sở thích, thói quen &amp; công việc của bạn khi trò chuyện nhiều (Auto-Memory)</label>
+            <label for="memory-input">Bộ nhớ cá nhân dài hạn (Jarvis tự tích lũy dần hoặc bạn thêm/xóa tại đây)</label>
+            <div class="actions memory-bar">
+              <select id="memory-category" aria-label="Phân loại mục ghi nhớ">
+                <option value="preference">Sở thích</option>
+                <option value="profile">Hồ sơ</option>
+                <option value="work">Công việc</option>
+                <option value="habit">Thói quen</option>
+                <option value="context">Ngữ cảnh</option>
+              </select>
+              <input id="memory-input" maxlength="600" placeholder="Ví dụ: Thích nghe nhạc lofi khi code, thường làm việc buổi tối…">
+              <button type="button" id="add-memory" class="secondary">Thêm</button>
+              <button type="button" id="clear-memories" class="secondary danger">Xóa hết</button>
+            </div>
+            <label class="check"><input id="memory-ws-only" type="checkbox">Chỉ áp dụng mục ghi nhớ mới cho workspace đang chọn</label>
+            <ul id="memories" class="resource-list" aria-label="Danh sách bộ nhớ cá nhân"></ul>
+            <p id="memory-status" class="status" role="status"></p>
+          </fieldset>
+          <fieldset id="voice-settings">
+            <legend>Giọng nói Việt–Anh &amp; Phím tắt</legend>
+            <p id="voice-pack-status" class="hint"></p>
+            <p id="hotkey-warning" class="status danger" hidden></p>
+            <div class="actions">
+              <button type="button" id="import-voice-auto" class="secondary">Tự nhận gói cục bộ</button>
+              <button type="button" id="import-voice-folder" class="secondary">Chọn thư mục gói</button>
+              <button type="button" id="remove-voice" class="secondary">Gỡ gói giọng nói</button>
+            </div>
+            <span class="field-label" id="ptt-mode-label">Cơ chế nhấn phím nói</span>
+            <div id="ptt-mode" class="segments" role="group" aria-labelledby="ptt-mode-label">
+              <label><input type="radio" name="ptt-mode" value="hold" checked>Giữ phím để nói</label>
+              <label><input type="radio" name="ptt-mode" value="toggle">Bấm để nói / tự ngắt</label>
+            </div>
+            <span class="field-label" id="voice-lang-label">Ngôn ngữ nhận dạng (Khuyên chọn Tiếng Việt để chuẩn dấu nhất)</span>
+            <div id="voice-lang" class="segments" role="group" aria-labelledby="voice-lang-label">
+              <label><input type="radio" name="voice-lang" value="vi" checked>Tiếng Việt (+ từ Anh)</label>
+              <label><input type="radio" name="voice-lang" value="auto">Tự động</label>
+              <label><input type="radio" name="voice-lang" value="en">English</label>
+            </div>
+            <div class="grid-two">
+              <div>
+                <label for="mic-device">Microphone (MME 48 kHz)</label>
+                <div class="actions">
+                  <select id="mic-device"></select>
+                  <button type="button" id="test-mic" class="secondary">Thử mic</button>
+                </div>
+              </div>
+              <div>
+                <label for="speaker-device">Loa phát</label>
+                <select id="speaker-device"></select>
+              </div>
+              <div>
+                <label for="voice-vi">Giọng đọc tiếng Việt</label>
+                <div class="actions">
+                  <select id="voice-vi"></select>
+                  <button type="button" id="test-tts-vi" class="secondary">Nghe thử</button>
+                </div>
+              </div>
+              <div>
+                <label for="voice-en">Giọng đọc tiếng Anh</label>
+                <div class="actions">
+                  <select id="voice-en"></select>
+                  <button type="button" id="test-tts-en" class="secondary">Nghe thử</button>
+                </div>
+              </div>
+            </div>
+            <label for="voice-speed">Tốc độ đọc: <span id="voice-speed-val">1,00x</span></label>
+            <input id="voice-speed" type="range" min="0.7" max="1.4" step="0.05" value="1">
+            <label for="speak-replies">Tự động đọc câu trả lời</label>
+            <select id="speak-replies">
+              <option value="voice_only">Chỉ đọc khi hỏi bằng giọng nói</option>
+              <option value="always">Luôn đọc mọi câu trả lời</option>
+              <option value="off">Tắt tự động đọc</option>
+            </select>
+            <label class="check"><input id="voice-ducking" type="checkbox">Tự hạ nhỏ nhạc nền khi Jarvis nghe/nói (Audio Ducking)</label>
+            <label class="check"><input id="voice-wake" type="checkbox">Đánh thức rảnh tay “Hey Jarvis” chạy nền (Opt-in · Chống nhiễu)</label>
+            <label class="check"><input id="voice-headphone" type="checkbox">Đang đeo tai nghe (cho phép nói đè ngắt lời trực tiếp)</label>
+            <div class="grid-two">
+              <div>
+                <span class="field-label" id="stt-backend-label">Backend STT (Whisper)</span>
+                <div id="stt-backend" class="segments" role="group" aria-labelledby="stt-backend-label">
+                  <label><input type="radio" name="stt-backend" value="auto" checked>Tự động</label>
+                  <label><input type="radio" name="stt-backend" value="vulkan">Vulkan</label>
+                  <label><input type="radio" name="stt-backend" value="cpu">CPU</label>
+                </div>
+              </div>
+              <div>
+                <label for="voice-idle">Giải phóng bộ nhớ giọng nói khi nghỉ</label>
+                <select id="voice-idle">
+                  <option value="60">Sau 1 phút</option>
+                  <option value="300" selected>Sau 5 phút</option>
+                  <option value="900">Sau 15 phút</option>
+                  <option value="0">Luôn giữ ấm</option>
+                </select>
+              </div>
+            </div>
+            <div class="grid-three">
+              <div>
+                <label for="hk-open">Phím mở Jarvis</label>
+                <input id="hk-open" class="hotkey-input" autocomplete="off" placeholder="Ctrl+Shift+J">
+              </div>
+              <div>
+                <label for="hk-ptt">Phím nhấn để nói</label>
+                <input id="hk-ptt" class="hotkey-input" autocomplete="off" placeholder="Ctrl+Shift+Space">
+              </div>
+              <div>
+                <label for="hk-stop">Phím ngắt phát</label>
+                <input id="hk-stop" class="hotkey-input" autocomplete="off" placeholder="Ctrl+Shift+X">
+              </div>
+            </div>
+            <p class="hint">Bấm vào ô phím tắt rồi nhấn tổ hợp phím mong muốn (Backspace để xóa). Chỉ văn bản chép lời mới gửi tới cloud.</p>
+          </fieldset>
+          <fieldset id="mcp-settings">
+            <legend>Kết nối MCP Servers (Dịch vụ ngoài)</legend>
+            <p class="hint">Khai báo tập trung 1 lần tại đây (biến môi trường &amp; header bí mật được mã hóa bằng Windows DPAPI), sau đó bật/tắt riêng từng MCP server cho mỗi Workspace ở bên dưới.</p>
+            <div class="grid-three">
+              <div>
+                <label for="mcp-name">Tên hiển thị</label>
+                <input id="mcp-name" maxlength="80" placeholder="Ví dụ: GitHub, Playwright, Notion…">
+              </div>
+              <div>
+                <label for="mcp-id">Mã ID (tùy chọn)</label>
+                <input id="mcp-id" maxlength="40" placeholder="Tự tạo từ tên nếu để trống">
+              </div>
+              <div>
+                <label for="mcp-transport">Giao thức (Transport)</label>
+                <select id="mcp-transport">
+                  <option value="stdio">Tiến trình cục bộ (stdio)</option>
+                  <option value="http">Streamable HTTP / SSE</option>
+                </select>
+              </div>
+            </div>
+            <div id="mcp-stdio-fields">
+              <div class="grid-two">
+                <div>
+                  <label for="mcp-command">Lệnh khởi chạy (Command)</label>
+                  <input id="mcp-command" placeholder="Ví dụ: npx, uvx, node, python…">
+                </div>
+                <div>
+                  <label for="mcp-args">Tham số (Args — cách nhau bởi dấu cách hoặc phẩy)</label>
+                  <input id="mcp-args" placeholder="Ví dụ: -y @modelcontextprotocol/server-github">
+                </div>
+              </div>
+              <label for="mcp-cwd">Thư mục làm việc (CWD — tùy chọn)</label>
+              <input id="mcp-cwd" placeholder="Để trống nếu dùng mặc định">
+              <label for="mcp-env">Biến môi trường bí mật (mỗi dòng KEY=VALUE · mã hóa DPAPI)</label>
+              <textarea id="mcp-env" rows="2" placeholder="GITHUB_PERSONAL_ACCESS_TOKEN=ghp_..."></textarea>
+            </div>
+            <div id="mcp-http-fields" hidden>
+              <label for="mcp-url">URL MCP Server (HTTPS hoặc HTTP localhost)</label>
+              <input id="mcp-url" type="url" placeholder="https://mcp.example.com/mcp">
+              <label for="mcp-headers">Headers xác thực (mỗi dòng Header: Value · mã hóa DPAPI)</label>
+              <textarea id="mcp-headers" rows="2" placeholder="Authorization: Bearer sk-..."></textarea>
+            </div>
+            <p id="mcp-secret-hint" class="hint" hidden></p>
+            <div class="actions">
+              <button type="button" id="save-mcp" class="secondary">Lưu MCP Server</button>
+              <button type="button" id="clear-mcp-form" class="secondary">Làm mới form</button>
+              <button type="button" id="open-mcp-json" class="secondary">Dán JSON mcpServers</button>
+            </div>
+            <div id="mcp-json-box" class="mcp-json-box" hidden>
+              <label for="mcp-json-input">Dán cấu hình JSON (tương thích Claude Desktop / Cursor / Antigravity)</label>
+              <textarea id="mcp-json-input" rows="5" placeholder='{"mcpServers": {"github": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"], "env": {"GITHUB_PERSONAL_ACCESS_TOKEN": "..."}}}}'></textarea>
+              <div class="actions">
+                <button type="button" id="import-mcp-btn" class="primary">Nhập cấu hình JSON</button>
+                <button type="button" id="cancel-mcp-json" class="secondary">Đóng</button>
+              </div>
+            </div>
+            <p id="mcp-status" class="status" role="status"></p>
+            <ul id="mcp-list" class="resource-list" aria-label="Danh sách MCP Servers đã khai báo"></ul>
+          </fieldset>
+          <fieldset id="workspace-profile">
+            <legend>Cấu hình riêng &amp; Quyền riêng tư của Workspace</legend>
+            <div class="grid-two">
+              <div>
+                <label for="ws-persona">Tính cách riêng của workspace</label>
+                <select id="ws-persona"></select>
+              </div>
+              <div>
+                <label for="ws-speak">Chế độ đọc phản hồi của workspace</label>
+                <select id="ws-speak">
+                  <option value="">Theo cài đặt giọng nói chung</option>
+                  <option value="voice_only">Chỉ đọc khi hỏi bằng giọng nói</option>
+                  <option value="always">Luôn đọc mọi câu trả lời</option>
+                  <option value="off">Tắt tự động đọc</option>
+                </select>
+              </div>
+            </div>
+            <label class="check"><input id="ws-low-vram" type="checkbox">Tiết kiệm VRAM khi chơi game (chuyển nhận dạng giọng nói sang CPU)</label>
+            <label class="check"><input id="ws-clipboard" type="checkbox">Cho phép đọc Clipboard khi được hỏi (dịch nhanh, tóm tắt đoạn vừa copy)</label>
+            <label class="check"><input id="ws-vision" type="checkbox">Cho phép nhìn cửa sổ đang mở — Vision (giải thích lỗi, dịch hộp thoại trên màn hình)</label>
+            <label for="rules">Rules</label><textarea id="rules" rows="4" maxlength="24000"></textarea>
+            <p class="hint">Rules, skill đã bật và tệp đính kèm được gửi cùng lượt chat tới model đang dùng.</p>
+            <span class="field-label">Công cụ Native (Hệ thống, Dev File/Terminal &amp; Windows Automation)</span>
+            <div id="tools" class="tools-grid"></div>
+            <span class="field-label">MCP Servers cho phép trong Workspace này</span>
+            <div id="ws-mcp-servers" class="tools-grid"></div>
+            <label for="app-name">Ứng dụng được phép mở (bỏ trống tên để tự lấy theo tệp .exe)</label>
+            <div class="actions">
+              <input id="app-name" maxlength="80" placeholder="Tên hiển thị (không bắt buộc nếu chọn .exe)">
+              <button type="button" id="pick-app" class="secondary">Chọn tệp .exe</button>
+              <button type="button" id="scan-apps" class="secondary">Quét thư mục ứng dụng</button>
+            </div>
+            <p id="apps-status" class="status" role="status"></p>
+            <ul id="apps" class="resource-list" aria-label="Danh sách ứng dụng được phép"></ul>
+          </fieldset>
+          <fieldset id="workspace-resources">
+            <legend>Thư mục và skills</legend>
+            <p class="hint">Chỉ có thể đính kèm tệp văn bản từ thư mục được cấp quyền. Skill được nhập từ thư mục chứa SKILL.md.</p>
+            <div class="actions">
+              <button type="button" id="grant-folder" class="secondary">Cấp quyền thư mục</button>
+              <button type="button" id="import-skill" class="secondary">Nhập skill</button>
+            </div>
+            <ul id="folders" class="resource-list" aria-label="Thư mục được cấp quyền"></ul>
+            <ul id="skills" class="resource-list" aria-label="Skills của workspace"></ul>
+            <p id="workspace-status" class="status" role="status"></p>
+          </fieldset>
+          <fieldset id="usage-panel">
+            <legend>Thống kê Token &amp; Ước tính chi phí</legend>
+            <div class="usage-cards">
+              <div class="usage-card"><span>Lượt vừa rồi</span><strong id="usage-turn">0</strong></div>
+              <div class="usage-card"><span>Phiên hiện tại</span><strong id="usage-session">0</strong></div>
+              <div class="usage-card"><span>Workspace này</span><strong id="usage-workspace">0</strong></div>
+              <div class="usage-card"><span>Tổng tích lũy</span><strong id="usage-total">0</strong></div>
+            </div>
+            <p id="usage-cost" class="hint"></p>
+            <ul id="usage-models" class="resource-list" aria-label="Token theo từng model"></ul>
+            <div class="grid-two">
+              <div>
+                <label for="input-price">Đơn giá Input (USD / 1M token)</label>
+                <input id="input-price" type="number" min="0" step="0.01" value="0">
+              </div>
+              <div>
+                <label for="output-price">Đơn giá Output (USD / 1M token)</label>
+                <input id="output-price" type="number" min="0" step="0.01" value="0">
+              </div>
+            </div>
           </fieldset>
           <fieldset>
-            <legend>Qwen3.5 4B</legend>
+            <legend>Qwen3.5 4B (Dự phòng &amp; Offline)</legend>
             <label class="check"><input id="fallback" type="checkbox">Dùng dự phòng khi cloud lỗi</label>
             <label class="check"><input id="local-only" type="checkbox">Chỉ dùng Qwen cục bộ</label>
             <span class="field-label" id="backend-label">Backend</span>
@@ -130,7 +392,7 @@
             <label class="check"><input id="autostart" type="checkbox">Khởi động cùng Windows</label>
           </fieldset>
           <div class="save-bar">
-            <button class="primary">Lưu cài đặt</button><button type="button" id="audit" class="secondary">Xuất nhật ký</button>
+            <button class="primary">Lưu tất cả cài đặt</button><button type="button" id="audit" class="secondary">Xuất nhật ký</button>
             <p class="status" id="settings-status" role="status"></p>
           </div>
         </form>

@@ -1,37 +1,40 @@
 # Jarvis Desktop cho Windows — Handoff
 
-## Việc tiếp theo
+## Trạng thái hiện tại (28/11/2026)
 
-Đọc [kế hoạch hiện hành](jarvis_development_plan_v3.md), [hướng dẫn desktop](desktop/README.md) và [báo cáo benchmark](docs/benchmarks.md). **Mốc 2 đã triển khai nhiều workspace, rules và skills.** Cần nghiệm thu trực tiếp menu khay và trình chọn thư mục/skill.
+Đọc [kế hoạch phát triển v5](jarvis_development_plan_v5.md), [hướng dẫn desktop](desktop/README.md) và [báo cáo benchmark](docs/benchmarks.md).
 
-1. [Lõi session Rust](desktop/src-tauri/src/sessions.rs) và [giao diện](desktop/src/main.ts) đã hỗ trợ tạo, đổi tên, mở lại và xóa session. Lịch sử lưu tại `%LOCALAPPDATA%\Jarvis\workspaces\default\sessions.json`.
-2. Đã thử bản debug với hồ sơ beta mô phỏng, giữ cấu hình kết nối và khóa DPAPI. Thử hai session với Qwen qua hai lần khởi động. Đổi session trong lúc chat vẫn ghi kết quả công cụ vào đúng session ban đầu.
-3. Workspace có model, tools, allowlist app, rules, quyền thư mục và skill riêng. Bản debug dùng Qwen xác nhận việc chuyển workspace giữa lượt, giữ kết quả công cụ ở workspace gốc, áp dụng rules và khôi phục hai workspace sau khi thoát. Bài Rust kiểm tra cách ly quyền đọc và công cụ. Base URL, khóa DPAPI và runtime Qwen thuộc hồ sơ chung. Skill dùng bản sao `SKILL.md`, mặc định tắt.
-4. Ngày 24/11/2026, build lại [bộ cài NSIS Mốc 2](desktop/src-tauri/target/release/bundle/nsis/Jarvis_0.1.0_x64-setup.exe). Cài beta cũ rồi chạy NSIS `/S /UPDATE` vào thư mục thử, xác nhận binary được thay, lịch sử hiện có và cấu hình thử giữ nguyên, khóa DPAPI mẫu giải mã được. Sau cài đè, WebView2 hiển thị lại danh sách session hiện có. Năm bài test Rust đạt.
+### Đã hoàn thiện trong phiên gần nhất (28/11/2026 — Hoàn thành trọn vẹn Lộ trình Jarvis v5: Mốc 8 → Mốc 12)
+- **Mốc 8 — MCP Client chuẩn (`desktop/src-tauri/src/mcp.rs`) & Quản lý MCP Server:**
+  - Xây dựng JSON-RPC 2.0 MCP Client hỗ trợ đầy đủ 2 transport: `stdio` (`CREATE_NO_WINDOW`, tự nhận diện shim `.cmd` của `npx`/`uvx`/`npm`, giữ kết nối sống theo pool, đọc cả JSON-line và `Content-Length`) và `Streamable HTTP / SSE` (hỗ trợ `Mcp-Session-Id`, custom auth headers và phản hồi JSON hoặc `text/event-stream`).
+  - Lưu cấu hình tập trung tại `%LOCALAPPDATA%\Jarvis\mcp.json`, mã hóa toàn bộ biến môi trường (`env`) và `headers` nhạy cảm bằng **Windows DPAPI**.
+  - Bổ sung giao diện quản lý MCP Servers tại **Cài đặt** (thêm/sửa/xóa, **Dán nhanh JSON `mcpServers`** tương thích Claude Desktop / Cursor / Antigravity, nút **Kiểm tra** hiển thị số lượng & danh sách tool) và checkbox bật/tắt riêng từng MCP server theo **Workspace** (`mcp__<server>__<tool>`).
+- **Mốc 9 — Agent Loop 15 bước, Timeline UI & Nút Dừng khẩn cấp:**
+  - Nâng vòng lặp thực thi công cụ trong `execute_chat_turn` lên **15 bước/lượt** kèm rút gọn kết quả dài thông minh (giữ phần đầu + phần cuối log).
+  - Thêm cờ hủy tức thì (`cancel_turn` gắn với nút **Dừng ngay** trên thanh Chat và phím tắt `Ctrl+Shift+X`), tự động ngắt luồng streaming LLM, dừng tiến trình lệnh con và giữ toàn vẹn lịch sử `sessions.json`.
+  - Hiển thị **Timeline tiến trình thu gọn được** ngay trong bong bóng hội thoại (lưu bền vững qua `_jarvis_steps`) và cập nhật tiến độ từng bước trên **Mini Overlay**; giọng nói TTS chỉ đọc tóm tắt kết quả cuối cùng sau khi hoàn tất chuỗi công cụ.
+- **Mốc 10 — Bộ công cụ Dev & File/Terminal Native (`desktop/src-tauri/src/dev_tools.rs`):**
+  - Bổ sung 6 công cụ native chạy trực tiếp trong Rust, ràng buộc chặt vào `folders` đã cấp quyền của Workspace: `list_dir`, `read_file`, `write_file`, `edit_file` (tự bảo toàn CRLF/LF), `search_files` (chuỗi & regex), và `run_command` (PowerShell UTF-8, timeout an toàn, ngắt tức thì theo nút Dừng).
+  - Tích hợp **blocklist cứng** chặn lệnh phá hủy cấp hệ thống (`format`, `diskpart`, `bcdedit`, `cipher /w`, `Stop-Computer`, `Restart-Computer`, xóa thư mục hệ thống hoặc xóa ngoài phạm vi `folders`) và ghi chi tiết vào `audit.jsonl`.
+- **Mốc 11 — Windows Desktop Automation 2 tầng (`desktop/src-tauri/src/automation.rs`):**
+  - **Tầng 1:** `manage_windows` (`list`, `focus`, `minimize`, `maximize`, `restore`, `close`, `snap_left`, `snap_right`) và `send_input` (gõ văn bản tiếng Việt Unicode qua `KEYEVENTF_UNICODE`, gửi tổ hợp phím tắt, click/double-click/right-click/move/scroll chuột theo màn hình ảo).
+  - **Tầng 2:** `ui_inspect` và `ui_action` dùng COM `IUIAutomation` (`Win32_UI_Accessibility`) trích xuất cây nút bấm/ô nhập liệu và thao tác chính xác (`invoke`, `set_value`, `focus`, `toggle`, `select`, `click_center` kèm fallback tự động), kết hợp mượt với `inspect_active_window` (Vision).
+- **Mốc 12 — Kiểm thử tổng thể, Tài liệu hóa & Build Release:**
+  - Bổ sung đầy đủ unit test cho MCP framing/namespace/import/DPAPI/HTTP end-to-end, sandbox thư mục & blocklist lệnh phá hủy, và Windows Automation (**12/12 unit tests pass**).
+  - Đã biên dịch bản release mới nhất tại `desktop\src-tauri\target\release\jarvis-desktop.exe`.
 
-Bộ 50 câu cloud, nghiệm thu đủ bốn công cụ và máy Windows thứ hai vẫn cần kiểm tra. Các mốc sau theo thứ tự chọn model và usage, nhấn để nói Việt–Anh, chẩn đoán Windows chỉ đọc và nghiệm thu bộ cài.
+### Các nền tảng Mốc 0 → 12 hiện có
+1. **Sessions, Workspaces, Rules, Skills & MCP:** `%LOCALAPPDATA%\Jarvis\workspaces`, `%LOCALAPPDATA%\Jarvis\mcp.json`, DPAPI cho khóa API & MCP secrets, Qwen3.5 4B dự phòng cục bộ, menu khay hệ thống.
+2. **Giọng nói song ngữ Việt–Anh, Mini Overlay & Wake Word:** `whisper-server.exe` (tự động tối ưu GPU/CPU), giọng **Hải Đăng** (`VieNeu-TTS v3 Turbo` ONNX INT8) + `Piper` (`tts_worker.py`), Mini Overlay `WS_EX_NOACTIVATE`, Audio Ducking.
+3. **Agent Đa bước (15 bước/lượt) + 26 công cụ Native + Hệ sinh thái MCP:** phần cứng DXGI VRAM, chẩn đoán Windows, media/volume/game capture, hẹn giờ/ghi chú/bộ nhớ cá nhân, Dev File/Terminal (`list_dir`, `read_file`, `write_file`, `edit_file`, `search_files`, `run_command`), và Windows Automation 2 tầng (`manage_windows`, `send_input`, `ui_inspect`, `ui_action`, `inspect_active_window`).
 
-Jarvis Desktop 1.0 cho Windows 11 x64 có chat và nhấn để nói Việt–Anh, session theo workspace, chọn model cloud/local, usage và chi phí, cài đặt mic/loa, nhiều giọng, phím tắt ở khay và chẩn đoán Windows chỉ đọc. OAuth tùy provider. Qwen3.5 4B là cấu hình dự phòng hiện có. Đánh thức khi chạy nền, điều khiển GUI kiểu Codex, hành động sửa hệ thống, skill chạy script và ngắt lời bằng giọng qua loa ngoài có nhánh phát triển riêng.
+## Build và kiểm thử nhanh
 
-## Đã có trong workspace
+Trên máy hiện tại (đã cấu hình sẵn `clang-cl` và offline crates trong `.local`):
 
-- Bản Rust nằm trong desktop/. Có giao diện chat, endpoint tùy chỉnh, khóa API DPAPI, công cụ Windows, allowlist, Qwen cục bộ, khay hệ thống và tùy chọn khởi động cùng Windows. Bộ cài chưa ký số nằm ở desktop/src-tauri/target/release/bundle/nsis/Jarvis-Setup.exe.
-- Đã thử cài và gỡ bộ cài trên máy hiện tại, đọc phần cứng qua worker đã cài, lưu và xóa khóa mẫu bằng DPAPI, stream Qwen thật từ UI và xác minh log đọc phần cứng. Ba bài kiểm thử Rust đạt, bài cloud 50 câu chờ endpoint được cấu hình.
-
-- Bản thử Tkinter mở từ Jarvis Desktop.cmd, có chat streaming, Base URL/Model ID/API key, lưu hoặc xóa khóa bằng DPAPI và chế độ chỉ local. CLI vẫn dùng được.
-- Bốn công cụ Windows gồm chỉnh âm lượng, mở/chuyển app qua allowlist, đọc CPU/RAM/ổ đĩa và mở URL. Registry xác thực tham số, có timeout 15 giây và ghi log. Luồng xác nhận cấp 2 đã được test với công cụ giả lập.
-- Qwen chạy qua llama.cpp trên localhost. Đã thử từ desktop và đọc CPU/RAM thật. Bài test desktop đi qua cloud mô phỏng. Đã có 11 bài test chạy đạt, gồm lưu/xóa khóa DPAPI trên tài khoản Windows.
-- Mã trong jarvis/ và công cụ trong tools/ là bản tham chiếu Python 3.12 dùng uv. .local/ và .venv/ được Git bỏ qua. Kiểm tra git status trước khi chỉnh vì repo đang có các tệp chưa được theo dõi.
-
-## Build và kiểm thử
-
-- Xem lệnh build chuẩn trong [README desktop](desktop/README.md). Trên máy hiện tại, có thể chạy `.\.local\build-jarvis.ps1 test` từ thư mục dự án để dùng Rust/MSVC toolchain đã chuẩn bị trong `.local`. Script `.local\build-release.ps1` có tác vụ `compile` và `bundle` cho bản release.
-- Bản debug hỗ trợ `JARVIS_TEST_DATA_DIR` để dùng hồ sơ tách riêng. Smoke test WebView đã dùng `.local\rust-desktop-smoke.py`. Bộ [50 câu chọn công cụ](desktop/src-tauri/tool-cases.jsonl) chạy theo hướng dẫn trong README và chỉ chấm lựa chọn công cụ cùng tham số.
-- Tại thời điểm bàn giao, Git chưa có commit. Mở session sau tại `D:\Projects\Jarvis-AI` để dùng mã nguồn và công cụ cục bộ đang có.
-
-## Dữ liệu tham chiếu cho giọng nói
-
-- Máy tham chiếu là i5-12400, RX 6700 XT 12 GB, RAM 32 GB. Mic PD100X qua MME thu đủ 36 mẫu. So khớp thiết bị theo tên/backend vì ID có thể thay đổi. WASAPI đã gặp lỗi chất lượng trên cấu hình này.
-- whisper.cpp large-v3-turbo Q5_0 nạp sẵn trên Vulkan có WER khoảng 19–20% và p50 nhận dạng khoảng 0,6 giây trên 36 mẫu. Vẫn có lỗi nhận dạng từ kỹ thuật. Giữ WAV gốc cho cấu hình benchmark hiện tại.
-- Hải Đăng qua VieNeu-TTS v3 Turbo ONNX INT8 trên CPU đã được người dùng chọn. Thời gian đến khối PCM đầu tiên p50 191 ms khi nạp sẵn. Piper là dự phòng. Đây là phép đo từng tầng.
-- Mic thu được tiếng loa của Jarvis. Tích hợp nhấn để nói và phím ngắt phát trước. Nghe nền dùng từ đánh thức cục bộ, tạm dừng nhận lệnh khi Jarvis phát và chỉ bật ngắt lời bằng giọng qua loa ngoài sau khi kiểm chứng AEC. Chỉ văn bản được gửi đến endpoint cloud.
+```powershell
+Stop-Process -Name "jarvis-desktop", "whisper-server" -Force -ErrorAction SilentlyContinue
+powershell -ExecutionPolicy Bypass -File .\.local\build-jarvis.ps1 test
+powershell -ExecutionPolicy Bypass -File .\.local\build-release.ps1 compile
+powershell -ExecutionPolicy Bypass -File .\.local\build-release.ps1 bundle
+```

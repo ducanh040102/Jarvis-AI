@@ -22,15 +22,44 @@ pub struct Skill {
     pub enabled: bool,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub model: String,
+    pub reasoning_effort: String,
+    pub persona_preset: String,
     pub tools: Vec<String>,
     pub apps: BTreeMap<String, String>,
     pub rules: String,
     pub folders: Vec<PathBuf>,
     pub skills: Vec<Skill>,
+    pub speak_replies: String,
+    pub low_vram: bool,
+    pub allow_clipboard: bool,
+    pub allow_vision: bool,
+    pub mcp_servers: Vec<String>,
+    pub tools_migrated: u8,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            reasoning_effort: String::new(),
+            persona_preset: String::new(),
+            tools: Vec::new(),
+            apps: BTreeMap::new(),
+            rules: String::new(),
+            folders: Vec::new(),
+            skills: Vec::new(),
+            speak_replies: String::new(),
+            low_vram: false,
+            allow_clipboard: true,
+            allow_vision: true,
+            mcp_servers: Vec::new(),
+            tools_migrated: 0,
+        }
+    }
 }
 
 impl Config {
@@ -49,8 +78,52 @@ impl Config {
         settings.apps.clone_from(&self.apps);
     }
 
-    pub fn instructions(&self) -> String {
+    pub fn compose_instructions(
+        &self,
+        effective_preset: &str,
+        user_title: &str,
+        persona_note: &str,
+        time_context: &str,
+        memory_block: &str,
+    ) -> String {
         let mut prompt = chat::PERSONA.to_owned();
+        prompt.push_str(chat::persona_instructions(effective_preset));
+        let title = user_title.trim();
+        if !title.is_empty() {
+            let self_pronoun = match effective_preset {
+                "companion" | "gamer_bro" => "\"mình\" (hoặc \"em\"/\"tôi\" tùy mạch thân mật)",
+                _ => "\"tôi\" (hoặc \"Jarvis\")",
+            };
+            prompt.push_str(&format!(
+                "\nCách xưng hô: gọi người dùng là \"{title}\" và tự xưng {self_pronoun} sao cho tự nhiên, gần gũi nhất với tính cách đang chọn."
+            ));
+        }
+        if !persona_note.trim().is_empty() {
+            prompt.push_str("\nGhi chú tính cách riêng của người dùng: ");
+            prompt.push_str(persona_note.trim());
+        }
+        if !time_context.trim().is_empty() {
+            prompt.push_str(&format!(
+                "\nThời gian thực tại máy người dùng: {time_context} (chỉ liên hệ tinh tế khi phù hợp ngữ cảnh trò chuyện, không nhắc giờ máy móc)."
+            ));
+        }
+        if !memory_block.is_empty() {
+            prompt.push_str(memory_block);
+        }
+        if !self.folders.is_empty() {
+            let folder_list = self
+                .folders
+                .iter()
+                .map(|p| {
+                    let s = p.to_string_lossy();
+                    s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            prompt.push_str(&format!(
+                "\nThư mục dự án đã được cấp quyền trong Workspace này: {folder_list}."
+            ));
+        }
         if !self.rules.trim().is_empty() {
             prompt.push_str("\n\nQuy tắc workspace:\n");
             prompt.push_str(&self.rules);
@@ -64,19 +137,43 @@ impl Config {
         prompt
     }
 
+    #[allow(dead_code)]
+    pub fn instructions(&self) -> String {
+        self.compose_instructions("jarvis_ironman", "", "", "", "")
+    }
+
     pub fn validate(&mut self) -> Outcome<()> {
         self.model = self.model.trim().to_owned();
+        self.reasoning_effort = self.reasoning_effort.trim().to_owned();
+        self.persona_preset = self.persona_preset.trim().to_owned();
         if self.model.len() > 512
             || self.rules.len() > MAX_TEXT
+            || !matches!(
+                self.reasoning_effort.as_str(),
+                "" | "low" | "medium" | "high"
+            )
+            || (!self.persona_preset.is_empty() && !chat::valid_persona(&self.persona_preset))
+            || !matches!(
+                self.speak_replies.as_str(),
+                "" | "voice_only" | "always" | "off"
+            )
             || self
                 .tools
                 .iter()
                 .any(|name| !TOOLS.contains(&name.as_str()))
+            || self.mcp_servers.len() > 32
+            || self.mcp_servers.iter().any(|id| {
+                id.is_empty()
+                    || id.len() > 48
+                    || !id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            })
             || self.apps.iter().any(|(name, path)| {
                 name.trim().is_empty() || name.len() > 80 || !crate::executable(path)
             })
         {
-            return Err("Model, rules hoặc danh sách công cụ không hợp lệ.".into());
+            return Err("Model, tính cách, rules hoặc danh sách công cụ không hợp lệ.".into());
         }
         Ok(())
     }
@@ -247,6 +344,28 @@ impl Workspaces {
         self.persist(index)?;
         self.sessions.insert(id, sessions);
         Ok(())
+    }
+
+    pub fn create_with_config(&mut self, name: &str, config: Config) -> Outcome<bool> {
+        if self
+            .entries()
+            .iter()
+            .any(|entry| entry.name.eq_ignore_ascii_case(name))
+        {
+            return Ok(false);
+        }
+        let id = self.index.next_id;
+        let mut index = self.index.clone();
+        index.next_id = id.checked_add(1).ok_or("Đã hết mã workspace.")?;
+        index.entries.push(Workspace {
+            id,
+            name: name.to_owned(),
+            config: Some(config),
+        });
+        let sessions = Sessions::load(&self.session_path(id))?;
+        self.persist(index)?;
+        self.sessions.insert(id, sessions);
+        Ok(true)
     }
 }
 

@@ -1,44 +1,51 @@
 # Jarvis Desktop cho Windows
 
-## Dùng bản beta
+## Hướng dẫn sử dụng (Jarvis v5 — MCP, Agent Đa bước & Windows Automation)
 
-Chạy bộ cài Jarvis, sau đó mở **Jarvis** từ Start Menu. Trong **Cài đặt**, nhập Base URL HTTPS của provider tương thích OpenAI, Model ID và API key. Bấm **Lưu cài đặt** rồi **Thử kết nối đã lưu**. Jarvis tự nối `/chat/completions`.
+Chạy bộ cài Jarvis hoặc `jarvis-desktop.exe`. Trong **Cài đặt → Kết nối AI Cloud**, nhập **Base URL** HTTPS của provider tương thích OpenAI, nhập **API key**, bấm **Tải danh sách model** (hoặc tự gõ Model ID), chọn **Mức suy luận (Reasoning Effort)** nếu cần và bấm **Lưu tất cả cài đặt**. Jarvis mã hóa khóa bằng Windows DPAPI và kết nối qua `/chat/completions`.
 
-Trong thanh bên, chọn **Tạo workspace** hoặc đổi workspace từ danh sách. Có thể đổi workspace từ menu **Workspace** ở khay hệ thống. Jarvis mở lại workspace và phiên đang chọn khi khởi động. Lịch sử và kết quả công cụ được lưu riêng dưới `%LOCALAPPDATA%\Jarvis\workspaces`.
+Trong thanh bên, bấm **Workspace** để tạo mới, chuyển đổi hoặc chọn **Tạo mẫu Làm việc & Giải trí** (tự động thiết lập sẵn 2 workspace chuyên biệt cùng các ứng dụng cài trên máy). Jarvis nhớ workspace và phiên đang mở qua các lần khởi động, đồng thời cho phép chuyển nhanh từ khay hệ thống.
 
-Trong **Cài đặt**, lưu Model ID, rules và quyền công cụ cho workspace đang chọn. Workspace **Mặc định** kế thừa model và công cụ của bản beta. Workspace mới khởi tạo với model của workspace đang chọn và quyền công cụ tắt. Base URL, API key, chế độ Qwen và tùy chọn khay dùng chung cho ứng dụng.
+### Kết nối dịch vụ ngoài qua MCP (Model Context Protocol)
+- Trong **Cài đặt → Kết nối MCP Servers (Dịch vụ ngoài)**, bạn có thể khai báo tập trung các MCP server chuẩn (`stdio` chạy qua `npx`/`uvx`/`node`/`python` hoặc `Streamable HTTP / SSE`), hoặc bấm **Dán JSON `mcpServers`** tương thích trực tiếp cấu hình của Claude Desktop / Cursor / Antigravity.
+- Mọi biến môi trường (`env`) và header xác thực (`headers`) đều được mã hóa trên đĩa tại `%LOCALAPPDATA%\Jarvis\mcp.json` bằng **Windows DPAPI**.
+- Bấm **Kiểm tra** để xác minh kết nối và xem số lượng công cụ tìm thấy; sau đó tích chọn bật/tắt riêng từng MCP server cho mỗi **Workspace** (các tool tự động gắn namespace `mcp__<server>__<tool>`).
 
-Chọn **Cấp quyền thư mục** để cho phép đính kèm tệp UTF-8 từ thư mục đó. Chọn **Nhập skill** và mở thư mục chứa `SKILL.md`, sau đó xem nội dung và bật skill nếu muốn đưa hướng dẫn vào lượt chat. Skill nhập vào ban đầu ở trạng thái tắt. Jarvis lưu bản sao của `SKILL.md` và hỗ trợ đính kèm tài liệu bổ sung vào từng lượt.
+### Agent Đa bước (15 bước/lượt), Timeline & Dừng khẩn cấp
+- Jarvis tự động thực thi chuỗi tối đa **15 bước công cụ mỗi lượt** và hiển thị **Timeline tiến trình thu gọn được** ngay trong bong bóng hội thoại (kèm cập nhật tiến độ ngắn gọn trên **Mini Overlay**).
+- Bấm nút **Dừng ngay** trên thanh nhập liệu (hoặc phím tắt `Ctrl+Shift+X`) bất kỳ lúc nào để hủy tức thì lượt đang chạy, dừng tiến trình lệnh con và ngắt phát âm thanh.
+- Khi trả lời bằng giọng nói, Jarvis chỉ đọc phần tóm tắt kết quả cuối cùng sau khi chuỗi công cụ hoàn tất.
 
-**Tải Qwen** cài model và runtime cục bộ. Nếu đã có đúng tệp Qwen3.5 4B Q4_K_M, dùng **Chọn tệp GGUF** để nhập. Có thể bật chế độ chỉ local hoặc dùng Qwen dự phòng. Cài đặt công cụ cho phép chọn từng ứng dụng Windows bằng tệp `.exe`. Đóng cửa sổ thu Jarvis về khay theo tùy chọn. Dùng **Thoát** ở khay để dừng hẳn.
+### 26 Công cụ Native (Hệ thống, Dev File/Terminal & Windows Automation 2 tầng)
+- **Làm việc Dev & File/Terminal (ràng buộc trong thư mục cấp quyền của Workspace):**
+  - `list_dir`, `read_file`, `write_file`, `edit_file`, `search_files` (hỗ trợ regex), và `run_command` (chạy PowerShell/Git/build/test với timeout an toàn và **blocklist cứng** chặn mọi lệnh phá hủy cấp hệ thống hoặc xóa ngoài thư mục cấp quyền; ghi toàn bộ vào `audit.jsonl`).
+- **Windows Desktop Automation 2 tầng:**
+  - **Tầng 1 (Window & Input):** `manage_windows` (`list`, `focus`, `minimize`, `maximize`, `restore`, `close`, `snap_left`, `snap_right`) và `send_input` (gõ tiếng Việt Unicode qua `KEYEVENTF_UNICODE`, gửi tổ hợp phím tắt `Ctrl+S`/`Alt+Tab`, click/cuộn chuột theo tọa độ màn hình).
+  - **Tầng 2 (Windows UI Automation + Vision):** `ui_inspect` và `ui_action` đọc cây giao diện `IUIAutomation` (Button, Edit, MenuItem, TabItem…) để bấm nút/điền ô chính xác; tự động kết hợp `inspect_active_window` (Vision) khi ứng dụng không lộ cây UI.
+- **Hệ thống, Giải trí & Cá nhân hóa:**
+  - `get_hardware_status` (CPU/RAM/GPU DXGI VRAM/Disk), `diagnose_windows`, `set_volume`, `control_media`, `launch_or_focus_app`, `open_url`, `search_content`, `take_screenshot`, `game_capture`, `open_folder`, `manage_timer`, `manage_notes`, `read_clipboard`, `remember_fact`, `forget_fact`.
+
+### Giọng nói Việt–Anh & Điều khiển rảnh tay
+- Trong **Giọng nói Việt–Anh & Phím tắt**, bấm **Tự nhận gói cục bộ** (hoặc **Chọn thư mục gói**) để nạp `whisper-server.exe` cùng giọng đọc tiếng Việt **Hải Đăng** (`VieNeu-TTS v3 Turbo`) và tiếng Anh `Piper`.
+- Mặc định giữ `Ctrl+Shift+Space` để nói (hoặc chuyển sang **Bấm để nói / tự ngắt**), `Ctrl+Shift+X` để ngắt phát / dừng khẩn cấp, `Ctrl+Shift+J` để mở cửa sổ chính.
+- Hỗ trợ **Mini Overlay** không chiếm focus khi đang code hay chơi game toàn màn hình, **Audio Ducking** và **Wake Word linh hoạt (“Jarvis”)**.
 
 ## Build từ mã nguồn
 
-Trên Windows x64 cần Rust MSVC, Visual Studio C++ Build Tools và Windows SDK, Node.js và WebView2. Từ thư mục `desktop`:
+Trên máy phát triển có sẵn `.local` (offline toolchain `clang-cl` + crates):
+
+```powershell
+Stop-Process -Name "jarvis-desktop", "whisper-server" -Force -ErrorAction SilentlyContinue
+powershell -ExecutionPolicy Bypass -File .\.local\build-jarvis.ps1 test
+powershell -ExecutionPolicy Bypass -File .\.local\build-release.ps1 compile
+powershell -ExecutionPolicy Bypass -File .\.local\build-release.ps1 bundle
+```
+
+Trên môi trường Windows x64 tiêu chuẩn:
 
 ```powershell
 npm ci
-npm run tauri dev
-```
-
-Dựng frontend, chạy kiểm thử Rust và tạo bộ cài:
-
-```powershell
 npm run build
 cargo test --locked --manifest-path src-tauri/Cargo.toml
 npm run tauri build -- --bundles nsis
-```
-
-Tauri tạo bộ cài trong `src-tauri/target/release/bundle/nsis`. Hồ sơ người dùng, khóa mã hóa DPAPI, nhật ký và gói local lưu dưới `%LOCALAPPDATA%\Jarvis`.
-
-## Nghiệm thu chọn công cụ
-
-Bài kiểm tra gửi 50 câu mẫu tới provider được chỉ định và so sánh công cụ cùng tham số. Bài kiểm tra không thực thi công cụ Windows.
-
-```powershell
-$env:JARVIS_BENCH_BASE_URL = Read-Host 'Base URL HTTPS'
-$env:JARVIS_BENCH_MODEL = Read-Host 'Model ID'
-$env:JARVIS_BENCH_API_KEY = Read-Host 'API key' -MaskInput
-cargo test --locked --manifest-path src-tauri/Cargo.toml score_tool_selection -- --ignored --nocapture
-Remove-Item Env:JARVIS_BENCH_API_KEY
 ```
