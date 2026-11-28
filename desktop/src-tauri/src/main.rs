@@ -4,10 +4,12 @@ mod assistant;
 mod automation;
 mod chat;
 mod dev_tools;
+mod diagnostics;
 mod local;
 mod mcp;
 mod overlay;
 mod sessions;
+mod updater;
 mod voice;
 mod windows_tools;
 mod workspaces;
@@ -49,7 +51,7 @@ use windows::{
 use windows_tools::Operation;
 use workspaces::{Config, Skill, Workspaces};
 
-const TOOLS: [&str; 26] = [
+const TOOLS: [&str; 27] = [
     "get_hardware_status",
     "diagnose_windows",
     "set_volume",
@@ -66,6 +68,7 @@ const TOOLS: [&str; 26] = [
     "inspect_active_window",
     "remember_fact",
     "forget_fact",
+    "manage_workspace",
     "list_dir",
     "read_file",
     "write_file",
@@ -87,6 +90,7 @@ struct Settings {
     background: bool,
     fallback: bool,
     local_only: bool,
+    local_model: String,
     backend: String,
     tools: Vec<String>,
     apps: BTreeMap<String, String>,
@@ -98,6 +102,9 @@ struct Settings {
     game_recorder: String,
     input_price_per_m: f64,
     output_price_per_m: f64,
+    auto_check_updates: bool,
+    update_url: String,
+    onboarding_done: bool,
 }
 
 impl Default for Settings {
@@ -109,6 +116,7 @@ impl Default for Settings {
             background: true,
             fallback: true,
             local_only: false,
+            local_model: local::MODEL.into(),
             backend: "auto".into(),
             tools: TOOLS.into_iter().map(str::to_owned).collect(),
             apps: BTreeMap::new(),
@@ -120,6 +128,9 @@ impl Default for Settings {
             game_recorder: "gamebar".into(),
             input_price_per_m: 0.0,
             output_price_per_m: 0.0,
+            auto_check_updates: true,
+            update_url: String::new(),
+            onboarding_done: false,
         }
     }
 }
@@ -128,20 +139,32 @@ impl Default for Settings {
 struct Profile {
     settings: Settings,
     key: Vec<u8>,
+    #[serde(default)]
+    stt_key: Vec<u8>,
+    #[serde(default)]
+    tts_key: Vec<u8>,
 }
 
 #[derive(Serialize)]
 struct Snapshot {
     settings: Settings,
     has_key: bool,
+    has_stt_key: bool,
+    has_tts_key: bool,
     local_ready: bool,
+    local_models: Vec<local::LocalModelView>,
     voice_ready: bool,
+    piper_status: voice::PiperStandaloneStatus,
+    whisper_vulkan_ready: bool,
+    oww_ready: bool,
+    stt_models: Vec<String>,
     autostart: bool,
     hotkey_warning: Option<String>,
     devices: voice::AudioDevices,
     memories: Vec<assistant::MemoryItem>,
     usage: assistant::UsageSummary,
     mcp_servers: Vec<mcp::McpServerView>,
+    app_version: String,
 }
 
 struct AppState {
@@ -211,7 +234,55 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Outcome<Option<T>> 
 }
 
 fn read_profile(root: &Path) -> Outcome<Profile> {
-    Ok(read_json(&root.join("profile.json"))?.unwrap_or_default())
+    let mut profile: Profile = read_json(&root.join("profile.json"))?.unwrap_or_default();
+    if !profile.settings.onboarding_done {
+        let local_folder = root.join("qwen");
+        let active_local = local::resolve_model_id(&profile.settings.local_model);
+        let any_local = local::ready_for(&local_folder, active_local)
+            || local::views(&local_folder, active_local)
+                .iter()
+                .any(|m| m.installed);
+        if !profile.key.is_empty() || any_local {
+            profile.settings.onboarding_done = true;
+        }
+    }
+    Ok(profile)
+}
+
+fn build_cloud_tts_config(profile: &Profile) -> Option<voice::CloudTtsConfig> {
+    let vcfg = &profile.settings.voice;
+    if profile.settings.local_only && vcfg.tts_provider != "cloud" {
+        return None;
+    }
+    let url = if !vcfg.tts_cloud_url.trim().is_empty() {
+        vcfg.tts_cloud_url.trim().to_owned()
+    } else {
+        profile.settings.base_url.trim().to_owned()
+    };
+    if url.is_empty() {
+        return None;
+    }
+    let key_bytes = if !profile.tts_key.is_empty() {
+        Some(&profile.tts_key)
+    } else if vcfg.tts_cloud_url.trim().is_empty() && !profile.key.is_empty() {
+        Some(&profile.key)
+    } else {
+        None
+    }?;
+    let api_key = dpapi(key_bytes, false)
+        .ok()
+        .and_then(|raw| String::from_utf8(raw).ok())?
+        .trim()
+        .to_owned();
+    if api_key.is_empty() {
+        return None;
+    }
+    Some(voice::CloudTtsConfig {
+        base_url: url,
+        api_key,
+        model: vcfg.tts_cloud_model.clone(),
+        voice: vcfg.tts_cloud_voice.clone(),
+    })
 }
 
 fn write_json(path: &Path, data: &impl Serialize) -> Outcome<()> {
@@ -236,17 +307,27 @@ fn snapshot(app: &AppHandle, state: &AppState) -> Snapshot {
         profile.settings.output_price_per_m,
     );
     let mcp_servers = state.mcp.views(&state.root).unwrap_or_default();
+    let local_folder = state.root.join("qwen");
+    let active_local = local::resolve_model_id(&profile.settings.local_model);
     Snapshot {
         settings: profile.settings.clone(),
         has_key: !profile.key.is_empty(),
-        local_ready: local::ready(&state.root.join("qwen")),
+        has_stt_key: !profile.stt_key.is_empty(),
+        has_tts_key: !profile.tts_key.is_empty(),
+        local_ready: local::ready_for(&local_folder, active_local),
+        local_models: local::views(&local_folder, active_local),
         voice_ready: voice::load_pack(&state.root).is_some(),
+        piper_status: voice::piper_standalone_status(&state.root),
+        whisper_vulkan_ready: voice::is_whisper_vulkan_ready(&state.root),
+        oww_ready: voice::resolve_oww_dir(&state.root).is_some(),
+        stt_models: voice::list_local_stt_models(&state.root),
         autostart: app.autolaunch().is_enabled().unwrap_or(false),
         hotkey_warning: state.hotkey_warning.lock().unwrap().clone(),
         devices: voice::list_devices(),
         memories,
         usage,
         mcp_servers,
+        app_version: updater::CURRENT_VERSION.to_owned(),
     }
 }
 
@@ -271,6 +352,10 @@ async fn save_settings(
     mut settings: Settings,
     api_key: String,
     delete_key: bool,
+    stt_api_key: Option<String>,
+    delete_stt_key: Option<bool>,
+    tts_api_key: Option<String>,
+    delete_tts_key: Option<bool>,
 ) -> Outcome<Snapshot> {
     let _guard = state
         .settings_gate
@@ -285,6 +370,11 @@ async fn save_settings(
     }
     if !matches!(settings.backend.as_str(), "auto" | "cpu" | "vulkan") {
         return Err("Backend không hợp lệ.".into());
+    }
+    settings.local_model = local::resolve_model_id(&settings.local_model).to_owned();
+    settings.update_url = settings.update_url.trim().to_owned();
+    if !settings.update_url.is_empty() {
+        updater::validate_update_url(&settings.update_url)?;
     }
     if !matches!(
         settings.game_recorder.as_str(),
@@ -348,12 +438,47 @@ async fn save_settings(
             }
             Vec::new()
         };
-        stop_local = current.settings.backend != settings.backend;
-        stop_voice_daemons = current.settings.voice.stt_backend != settings.voice.stt_backend;
+        let stt_key_raw = stt_api_key.unwrap_or_default();
+        let stt_key = if delete_stt_key.unwrap_or(false) {
+            Vec::new()
+        } else if !stt_key_raw.trim().is_empty() {
+            if !stt_key_raw.bytes().all(|b| (33..=126).contains(&b)) || stt_key_raw.len() > 4096 {
+                return Err("API key Cloud STT không hợp lệ.".into());
+            }
+            dpapi(stt_key_raw.trim().as_bytes(), true)?
+        } else if current.settings.voice.stt_cloud_url == settings.voice.stt_cloud_url {
+            current.stt_key.clone()
+        } else {
+            Vec::new()
+        };
+        let tts_key_raw = tts_api_key.unwrap_or_default();
+        let tts_key = if delete_tts_key.unwrap_or(false) {
+            Vec::new()
+        } else if !tts_key_raw.trim().is_empty() {
+            if !tts_key_raw.bytes().all(|b| (33..=126).contains(&b)) || tts_key_raw.len() > 4096 {
+                return Err("API key Cloud TTS không hợp lệ.".into());
+            }
+            dpapi(tts_key_raw.trim().as_bytes(), true)?
+        } else if current.settings.voice.tts_cloud_url == settings.voice.tts_cloud_url {
+            current.tts_key.clone()
+        } else {
+            Vec::new()
+        };
+        settings.onboarding_done = settings.onboarding_done || current.settings.onboarding_done;
+        stop_local = current.settings.backend != settings.backend
+            || current.settings.local_model != settings.local_model;
+        stop_voice_daemons = current.settings.voice.stt_backend != settings.voice.stt_backend
+            || current.settings.voice.stt_local_model != settings.voice.stt_local_model;
         let restart_wake = current.settings.voice.wake_word != settings.voice.wake_word
+            || current.settings.voice.wake_engine != settings.voice.wake_engine
             || current.settings.voice.mic != settings.voice.mic;
         settings.version = 1;
-        let profile = Profile { settings, key };
+        let profile = Profile {
+            settings,
+            key,
+            stt_key,
+            tts_key,
+        };
         write_json(&state.root.join("profile.json"), &profile)?;
         *current = profile;
         if restart_wake {
@@ -365,6 +490,16 @@ async fn save_settings(
     }
     if stop_voice_daemons {
         state.voice.stop_daemons();
+    }
+    Ok(snapshot(&app, &state))
+}
+
+#[tauri::command]
+fn complete_onboarding(app: AppHandle, state: State<AppState>) -> Outcome<Snapshot> {
+    {
+        let mut current = state.profile.lock().unwrap();
+        current.settings.onboarding_done = true;
+        write_json(&state.root.join("profile.json"), &*current)?;
     }
     Ok(snapshot(&app, &state))
 }
@@ -433,6 +568,25 @@ async fn pick_file(app: AppHandle, model: bool) -> Outcome<Option<String>> {
         builder = builder.set_parent(&win);
     }
     builder.pick_file(move |picked| {
+        let _ = tx.send(picked);
+    });
+    match rx.await.map_err(|e| e.to_string())? {
+        Some(path) => path
+            .into_path()
+            .map(|p| Some(p.to_string_lossy().into_owned()))
+            .map_err(|e| e.to_string()),
+        None => Ok(None),
+    }
+}
+
+#[tauri::command]
+async fn pick_folder(app: AppHandle) -> Outcome<Option<String>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut builder = app.dialog().file();
+    if let Some(win) = app.get_webview_window("main") {
+        builder = builder.set_parent(&win);
+    }
+    builder.pick_folder(move |picked| {
         let _ = tx.send(picked);
     });
     match rx.await.map_err(|e| e.to_string())? {
@@ -527,10 +681,11 @@ async fn test_connection(
     workspace_id: u32,
     use_local: bool,
 ) -> Outcome<String> {
-    let (backend, provider) = {
+    let (backend, local_model, provider) = {
         let profile = state.profile.lock().unwrap();
         (
             profile.settings.backend.clone(),
+            profile.settings.local_model.clone(),
             if use_local {
                 None
             } else {
@@ -553,7 +708,12 @@ async fn test_connection(
         None => {
             state
                 .local
-                .provider(&state.client, &state.root.join("qwen"), &backend)
+                .provider(
+                    &state.client,
+                    &state.root.join("qwen"),
+                    &local_model,
+                    &backend,
+                )
                 .await?
         }
     };
@@ -577,6 +737,7 @@ async fn test_connection(
 #[tauri::command]
 async fn install_local(
     state: State<'_, AppState>,
+    model_id: Option<String>,
     imported: Option<PathBuf>,
     progress: Channel<String>,
 ) -> Outcome<()> {
@@ -584,24 +745,95 @@ async fn install_local(
         .local
         .gate
         .try_lock()
-        .map_err(|_| "Gói Qwen đang được dùng.")?;
+        .map_err(|_| "Model cục bộ đang được dùng.")?;
+    let target_id = {
+        let current_model = state.profile.lock().unwrap().settings.local_model.clone();
+        let raw = model_id.as_deref().unwrap_or(&current_model);
+        local::resolve_model_id(raw).to_owned()
+    };
     state.local.stop();
-    local::install(&state.root.join("qwen"), imported, &progress).await
+    local::install(&state.root.join("qwen"), &target_id, imported, &progress).await?;
+    {
+        let mut current = state.profile.lock().unwrap();
+        current.settings.local_model = target_id;
+        write_json(&state.root.join("profile.json"), &*current)?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
-async fn remove_local(state: State<'_, AppState>) -> Outcome<()> {
+fn select_local_model(
+    app: AppHandle,
+    state: State<AppState>,
+    model_id: String,
+) -> Outcome<Snapshot> {
+    let spec = local::find_spec(&model_id)
+        .ok_or_else(|| format!("Không tìm thấy model cục bộ '{model_id}'."))?;
+    if !local::ready_for(&state.root.join("qwen"), spec.id) {
+        return Err(format!("Model {} chưa được cài trên máy.", spec.name));
+    }
+    state.local.stop();
+    {
+        let mut current = state.profile.lock().unwrap();
+        current.settings.local_model = spec.id.to_owned();
+        write_json(&state.root.join("profile.json"), &*current)?;
+    }
+    Ok(snapshot(&app, &state))
+}
+
+#[tauri::command]
+async fn remove_local(state: State<'_, AppState>, model_id: Option<String>) -> Outcome<()> {
     let _guard = state
         .local
         .gate
         .try_lock()
-        .map_err(|_| "Gói Qwen đang được dùng.")?;
+        .map_err(|_| "Model cục bộ đang được dùng.")?;
     state.local.stop();
-    let folder = state.root.join("qwen");
-    if folder.exists() {
-        fs::remove_dir_all(folder).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    local::remove_model(&state.root.join("qwen"), model_id.as_deref())
+}
+
+#[tauri::command]
+async fn check_app_update(
+    state: State<'_, AppState>,
+    custom_url: Option<String>,
+) -> Outcome<updater::UpdateCheckResult> {
+    let endpoint = custom_url
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| state.profile.lock().unwrap().settings.update_url.clone());
+    updater::check_for_update(&state.client, &endpoint).await
+}
+
+#[tauri::command]
+async fn install_app_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    download_url: String,
+    sha256: Option<String>,
+    progress: Channel<String>,
+) -> Outcome<String> {
+    let _guard = state
+        .settings_gate
+        .try_lock()
+        .map_err(|_| "Đợi lượt chat hoặc thao tác hiện tại kết thúc.")?;
+    let installer = updater::download_update_installer(
+        &state.root,
+        &download_url,
+        sha256.as_deref(),
+        &progress,
+    )
+    .await?;
+    let _ = progress.send("Đang áp dụng bản cập nhật và khởi động lại Jarvis…".into());
+    state.local.stop();
+    state.voice.stop_daemons();
+    state.mcp.stop_all();
+    updater::launch_silent_installer_and_relaunch(&installer)?;
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        app_handle.exit(0);
+    });
+    Ok("Đang cập nhật và khởi động lại Jarvis…".into())
 }
 
 #[tauri::command]
@@ -640,6 +872,23 @@ async fn import_voice_pack(
         .await
         .map_err(|e| e.to_string())??;
     Ok(snapshot(&app, &state))
+}
+
+#[tauri::command]
+async fn download_voice_component(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    component: String,
+    progress: Channel<String>,
+) -> Outcome<(Snapshot, String)> {
+    let _guard = state
+        .settings_gate
+        .try_lock()
+        .map_err(|_| "Đợi tác vụ hiện tại kết thúc.")?;
+    let msg = voice::download_component(&state.root, &component, &progress).await?;
+    state.voice.stop_daemons();
+    state.voice.wake_restart_flag.store(true, Ordering::SeqCst);
+    Ok((snapshot(&app, &state), msg))
 }
 
 #[tauri::command]
@@ -685,21 +934,25 @@ async fn test_mic(app: AppHandle, state: State<'_, AppState>) -> Outcome<String>
     let Some(wav) = recorded?? else {
         return Err("Tín hiệu mic quá nhỏ hoặc im lặng trong 2,5 giây thử.".into());
     };
-    if voice::load_pack(&state.root).is_some() {
-        let _guard = state.voice.gate.lock().await;
-        let text = state
-            .voice
-            .transcribe(
-                &state.client,
-                &state.root,
-                wav,
-                &voice_cfg.language,
-                &voice_cfg.stt_backend,
-                "Jarvis, kiểm tra microphone",
-            )
-            .await?;
+    let ws_low_vram = active_workspace_and_session(&state)
+        .map(|(_, _, c)| c.low_vram)
+        .unwrap_or(false);
+    let backend = if ws_low_vram {
+        "cpu"
+    } else {
+        voice_cfg.stt_backend.as_str()
+    };
+    if voice_cfg.stt_provider == "cloud" || voice::load_pack(&state.root).is_some() {
+        let (text, source) = transcribe_speech(
+            &state,
+            wav,
+            &voice_cfg.language,
+            backend,
+            "Jarvis, kiểm tra microphone",
+        )
+        .await?;
         if !text.is_empty() {
-            return Ok(format!("Mic hoạt động tốt · Nhận dạng: “{text}”"));
+            return Ok(format!("Mic hoạt động tốt ({source}) · Nhận dạng: “{text}”"));
         }
     }
     Ok("Mic thu tín hiệu rõ ràng.".into())
@@ -707,7 +960,13 @@ async fn test_mic(app: AppHandle, state: State<'_, AppState>) -> Outcome<String>
 
 #[tauri::command]
 async fn test_tts(app: AppHandle, state: State<'_, AppState>, english: bool) -> Outcome<String> {
-    let voice_cfg = state.profile.lock().unwrap().settings.voice.clone();
+    let (voice_cfg, cloud_tts) = {
+        let profile = state.profile.lock().unwrap();
+        (
+            profile.settings.voice.clone(),
+            build_cloud_tts_config(&profile),
+        )
+    };
     let (sample, lang, chosen_voice) = if english {
         (
             "Hello, I am Jarvis. Voice systems are online and ready.",
@@ -736,15 +995,35 @@ async fn test_tts(app: AppHandle, state: State<'_, AppState>, english: bool) -> 
         res
     });
     let root = state.root.clone();
+    let root_log = state.root.clone();
+    let client = state.client.clone();
     let engine = state.voice.clone();
     let chosen_clone = chosen_voice.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        engine.synthesize_into_channel(&root, sample, lang, &chosen_clone, gen, &pcm_tx)
+    let tts_provider = voice_cfg.tts_provider.clone();
+    let synth_res = tauri::async_runtime::spawn_blocking(move || {
+        engine.synthesize_into_channel(
+            &client,
+            &root,
+            sample,
+            lang,
+            &chosen_clone,
+            &tts_provider,
+            cloud_tts.as_ref(),
+            gen,
+            &pcm_tx,
+        )
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| e.to_string())?;
+    let engine_used = match synth_res {
+        Ok(label) => label,
+        Err(err) => {
+            diagnostics::log_event(&root_log, "ERROR", "test_tts", &err);
+            return Err(err);
+        }
+    };
     play_handle.join().map_err(|_| "Luồng phát âm thanh gặp lỗi.".to_owned())??;
-    Ok(format!("Đã phát thử với giọng {chosen_voice}."))
+    Ok(format!("Đã phát thử qua {engine_used} ({chosen_voice})."))
 }
 
 #[tauri::command]
@@ -827,6 +1106,162 @@ async fn test_mcp_server(
         "tools": tool_names,
         "snapshot": snapshot(&app, &state),
     }))
+}
+
+#[tauri::command]
+fn get_mcp_catalog() -> Outcome<Value> {
+    Ok(json!({
+        "catalog": mcp::curated_catalog(),
+        "runtimes": mcp::detect_runtimes(),
+    }))
+}
+
+#[tauri::command]
+async fn install_mcp_runtime(runtime: String) -> Outcome<Value> {
+    let message = mcp::install_runtime_via_winget(&runtime).await?;
+    Ok(json!({
+        "message": message,
+        "runtimes": mcp::detect_runtimes(),
+    }))
+}
+
+#[tauri::command]
+async fn install_mcp_from_catalog(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    catalog_id: String,
+    values: BTreeMap<String, String>,
+    enable_in_workspace: Option<u32>,
+    verify: bool,
+    catalog_item: Option<mcp::McpCatalogItem>,
+) -> Outcome<Value> {
+    let clean_id = if let Some(ref item) = catalog_item {
+        let s = mcp::sanitize_id(&item.id);
+        if s.is_empty() {
+            catalog_id.trim().to_owned()
+        } else {
+            s
+        }
+    } else {
+        catalog_id.trim().to_owned()
+    };
+    let updated_ws_mcp = {
+        let _guard = state
+            .settings_gate
+            .try_lock()
+            .map_err(|_| "Đợi lượt chat hiện tại kết thúc.")?;
+        let input = if let Some(ref item) = catalog_item {
+            mcp::build_catalog_item_install_input(item, &values)?
+        } else {
+            mcp::build_catalog_install_input(&clean_id, &values)?
+        };
+        state.mcp.upsert_server(&state.root, input).await?;
+
+        if let Some(ws_id) = enable_in_workspace {
+            let profile = state.profile.lock().unwrap();
+            let cfg = state
+                .workspaces
+                .lock()
+                .unwrap()
+                .update_config(ws_id, &profile.settings, |cfg| {
+                    if !cfg.mcp_servers.iter().any(|x| x == &clean_id) {
+                        cfg.mcp_servers.push(clean_id.clone());
+                    }
+                    cfg.validate()
+                })?;
+            Some(cfg.mcp_servers)
+        } else {
+            None
+        }
+    };
+
+    let (verified, count, tools, verify_error) = if verify {
+        match state
+            .mcp
+            .refresh_server_tools(&state.root, &state.client, &clean_id)
+            .await
+        {
+            Ok(list) => {
+                let names: Vec<String> = list.into_iter().map(|t| t.name).collect();
+                (true, names.len(), names, Value::Null)
+            }
+            Err(err) => (false, 0usize, Vec::new(), Value::String(err)),
+        }
+    } else {
+        (false, 0usize, Vec::new(), Value::Null)
+    };
+
+    Ok(json!({
+        "id": clean_id,
+        "verified": verified,
+        "count": count,
+        "tools": tools,
+        "verify_error": verify_error,
+        "workspace_mcp_servers": updated_ws_mcp,
+        "snapshot": snapshot(&app, &state),
+    }))
+}
+
+#[tauri::command]
+fn discover_external_mcp() -> Outcome<Vec<mcp::DiscoveredExternalMcp>> {
+    Ok(mcp::discover_external_mcp())
+}
+
+#[tauri::command]
+async fn import_external_mcp(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_path: String,
+    ids: Vec<String>,
+    enable_in_workspace: Option<u32>,
+) -> Outcome<Value> {
+    let entries = mcp::load_external_mcp_entries(&source_path, &ids)?;
+    let (imported_ids, updated_ws_mcp) = {
+        let _guard = state
+            .settings_gate
+            .try_lock()
+            .map_err(|_| "Đợi lượt chat hiện tại kết thúc.")?;
+        let mut imported = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let id = entry.id.clone();
+            state.mcp.upsert_server(&state.root, entry).await?;
+            imported.push(id);
+        }
+        let ws_mcp = if let Some(ws_id) = enable_in_workspace {
+            let profile = state.profile.lock().unwrap();
+            let cfg = state
+                .workspaces
+                .lock()
+                .unwrap()
+                .update_config(ws_id, &profile.settings, |cfg| {
+                    for id in &imported {
+                        if !cfg.mcp_servers.iter().any(|x| x == id) {
+                            cfg.mcp_servers.push(id.clone());
+                        }
+                    }
+                    cfg.validate()
+                })?;
+            Some(cfg.mcp_servers)
+        } else {
+            None
+        };
+        (imported, ws_mcp)
+    };
+
+    Ok(json!({
+        "imported": imported_ids.len(),
+        "ids": imported_ids,
+        "workspace_mcp_servers": updated_ws_mcp,
+        "snapshot": snapshot(&app, &state),
+    }))
+}
+
+#[tauri::command]
+async fn search_mcp_registry(
+    state: State<'_, AppState>,
+    query: String,
+) -> Outcome<Vec<mcp::McpCatalogItem>> {
+    mcp::search_official_registry(&state.client, &query, 12).await
 }
 
 #[tauri::command]
@@ -930,6 +1365,15 @@ fn schemas(settings: &Settings, ws_config: &Config) -> Vec<Value> {
                 "Xóa một mục khỏi bộ nhớ cá nhân theo mã id.",
                 json!({"id": {"type": "integer"}}),
                 json!(["id"]),
+            ),
+            "manage_workspace" => (
+                "Chuyển đổi giữa các Workspace của Jarvis (ví dụ: Mặc định, Làm việc, Giải trí), liệt kê các workspace hiện có, hoặc tạo cuộc trò chuyện mới theo yêu cầu người dùng.",
+                json!({
+                    "action": {"type": "string", "enum": ["list", "switch_workspace", "new_session"]},
+                    "workspace": {"type": "string", "description": "Tên hoặc ID workspace muốn chuyển sang khi action='switch_workspace' (ví dụ: 'Làm việc', 'Giải trí', 'Mặc định')."},
+                    "title": {"type": "string", "description": "Tên tùy chọn cho cuộc trò chuyện mới khi action='new_session'."}
+                }),
+                json!(["action"]),
             ),
             "list_dir" => (
                 "Liệt kê tệp và thư mục con trong thư mục đã cấp quyền của Workspace (tự bỏ qua .git, node_modules, target, .venv).",
@@ -1259,7 +1703,13 @@ fn speak_background_alert(app: AppHandle, message: String) {
     overlay::set_overlay(&app, "speaking", &message);
     std::thread::spawn(move || {
         let state = app.state::<AppState>();
-        let vcfg = state.profile.lock().unwrap().settings.voice.clone();
+        let (vcfg, cloud_tts) = {
+            let profile = state.profile.lock().unwrap();
+            (
+                profile.settings.voice.clone(),
+                build_cloud_tts_config(&profile),
+            )
+        };
         state
             .voice
             .playback
@@ -1276,10 +1726,13 @@ fn speak_background_alert(app: AppHandle, message: String) {
             let _ = playback.play_stream_rx(&speaker, speed, gen, pcm_rx);
         });
         let _ = state.voice.synthesize_into_channel(
+            &state.client,
             &state.root,
             &message,
             "vi",
             &vcfg.voice_vi,
+            &vcfg.tts_provider,
+            cloud_tts.as_ref(),
             gen,
             &pcm_tx,
         );
@@ -1674,6 +2127,131 @@ async fn dispatch_tool(
             audit(&state.root, name, "ok")?;
             return Ok((out, None));
         }
+        "manage_workspace" => {
+            let args: Value =
+                serde_json::from_str(arguments).map_err(|_| "Tham số không phải JSON.")?;
+            let action = args["action"]
+                .as_str()
+                .ok_or("Thiếu tham số action cho manage_workspace.")?;
+            let out = match action {
+                "list" => {
+                    let workspaces = state.workspaces.lock().unwrap();
+                    let active = workspaces.active();
+                    let list: Vec<Value> = workspaces
+                        .entries()
+                        .iter()
+                        .map(|w| json!({"id": w.id, "name": w.name, "active": w.id == active}))
+                        .collect();
+                    let active_name = workspaces
+                        .entries()
+                        .iter()
+                        .find(|w| w.id == active)
+                        .map(|w| w.name.clone())
+                        .unwrap_or_default();
+                    json!({"active_id": active, "active_name": active_name, "workspaces": list})
+                }
+                "switch_workspace" => {
+                    let query = args["workspace"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or("Thiếu tên hoặc ID workspace cần chuyển sang.")?;
+                    let fold_vn = |s: &str| -> String {
+                        s.to_lowercase()
+                            .chars()
+                            .map(|c| match c {
+                                'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ'
+                                | 'ă' | 'ằ' | 'ắ' | 'ặ' | 'ẳ' | 'ẵ' => 'a',
+                                'è' | 'é' | 'ẹ' | 'ẻ' | 'ẽ' | 'ê' | 'ề' | 'ế' | 'ệ' | 'ể' | 'ễ' => {
+                                    'e'
+                                }
+                                'ì' | 'í' | 'ị' | 'ỉ' | 'ĩ' => 'i',
+                                'ò' | 'ó' | 'ọ' | 'ỏ' | 'õ' | 'ô' | 'ồ' | 'ố' | 'ộ' | 'ổ' | 'ỗ'
+                                | 'ơ' | 'ờ' | 'ớ' | 'ợ' | 'ở' | 'ỡ' => 'o',
+                                'ù' | 'ú' | 'ụ' | 'ủ' | 'ũ' | 'ư' | 'ừ' | 'ứ' | 'ự' | 'ử' | 'ữ' => {
+                                    'u'
+                                }
+                                'ỳ' | 'ý' | 'ỵ' | 'ỷ' | 'ỹ' => 'y',
+                                'đ' => 'd',
+                                other => other,
+                            })
+                            .collect()
+                    };
+                    let q_fold = fold_vn(query);
+                    let q_id = query.parse::<u32>().ok();
+                    let (target_id, target_name) = {
+                        let mut workspaces = state.workspaces.lock().unwrap();
+                        let found = workspaces
+                            .entries()
+                            .iter()
+                            .find(|w| Some(w.id) == q_id || fold_vn(&w.name) == q_fold)
+                            .or_else(|| {
+                                workspaces
+                                    .entries()
+                                    .iter()
+                                    .find(|w| fold_vn(&w.name).contains(&q_fold))
+                            })
+                            .map(|w| (w.id, w.name.clone()));
+                        let Some((tid, tname)) = found else {
+                            let avail: Vec<String> = workspaces
+                                .entries()
+                                .iter()
+                                .map(|w| w.name.clone())
+                                .collect();
+                            return Err(format!(
+                                "Không tìm thấy workspace '{query}'. Các workspace hiện có: {}.",
+                                avail.join(", ")
+                            ));
+                        };
+                        workspaces.switch(tid)?;
+                        workspaces.ensure_loaded(tid)?;
+                        (tid, tname)
+                    };
+                    refresh_tray(app);
+                    let _ = app.emit("workspace-changed", Option::<String>::None);
+                    json!({
+                        "switched": true,
+                        "workspace_id": target_id,
+                        "workspace_name": target_name
+                    })
+                }
+                "new_session" => {
+                    let custom_title = args["title"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let (active_ws, new_id, final_title) = {
+                        let mut workspaces = state.workspaces.lock().unwrap();
+                        let active_ws = workspaces.active();
+                        let mut created_id = 0u32;
+                        let mut created_title = String::new();
+                        workspaces.update_sessions(active_ws, |sessions| {
+                            sessions.create()?;
+                            let (sid, _) = sessions.active_info();
+                            if let Some(t) = custom_title.clone() {
+                                let _ = sessions.rename(sid, t);
+                            }
+                            let (cid, ctitle) = sessions.active_info();
+                            created_id = cid;
+                            created_title = ctitle;
+                            Ok(())
+                        })?;
+                        (active_ws, created_id, created_title)
+                    };
+                    let _ = app.emit("workspace-changed", Option::<String>::None);
+                    json!({
+                        "created": true,
+                        "workspace_id": active_ws,
+                        "session_id": new_id,
+                        "title": final_title
+                    })
+                }
+                _ => return Err("Hành động manage_workspace không hợp lệ.".into()),
+            };
+            audit(&state.root, name, "ok")?;
+            return Ok((out, None));
+        }
         "read_clipboard" => {
             if !ws_config.allow_clipboard {
                 audit(&state.root, name, "blocked")?;
@@ -1889,7 +2467,7 @@ async fn execute_chat_turn(
         .try_lock()
         .map_err(|_| "Một lượt chat đang chạy.")?;
     state.cancel_turn.store(false, Ordering::SeqCst);
-    let (settings, cloud, config) = {
+    let (settings, cloud, config, cloud_tts) = {
         let profile = state.profile.lock().unwrap();
         let config = state
             .workspaces
@@ -1898,6 +2476,7 @@ async fn execute_chat_turn(
             .config(workspace_id, &profile.settings)?;
         let mut settings = profile.settings.clone();
         config.apply(&mut settings);
+        let cloud_tts = build_cloud_tts_config(&profile);
         (
             settings,
             if profile.settings.local_only {
@@ -1906,6 +2485,7 @@ async fn execute_chat_turn(
                 Some(cloud_provider(&profile, &config.model)?)
             },
             config,
+            cloud_tts,
         )
     };
     let destination = Destination {
@@ -1952,6 +2532,7 @@ async fn execute_chat_turn(
         let (sentence_tx, sentence_rx) = std::sync::mpsc::channel::<String>();
         let (pcm_tx, pcm_rx) = std::sync::mpsc::channel::<(u32, Vec<i16>)>();
         let root = state.root.clone();
+        let client = state.client.clone();
         let engine = state.voice.clone();
         let vcfg = settings.voice.clone();
         std::thread::spawn(move || {
@@ -1965,10 +2546,18 @@ async fn execute_chat_turn(
                 } else {
                     &vcfg.voice_vi
                 };
-                if engine
-                    .synthesize_into_channel(&root, &sentence, lang, chosen, gen, &pcm_tx)
-                    .is_err()
-                {
+                if let Err(err) = engine.synthesize_into_channel(
+                    &client,
+                    &root,
+                    &sentence,
+                    lang,
+                    chosen,
+                    &vcfg.tts_provider,
+                    cloud_tts.as_ref(),
+                    gen,
+                    &pcm_tx,
+                ) {
+                    diagnostics::log_event(&root, "ERROR", "tts", &err);
                     break;
                 }
             }
@@ -1998,7 +2587,12 @@ async fn execute_chat_turn(
             local_guard = Some(state.local.gate.lock().await);
             state
                 .local
-                .provider(&state.client, &state.root.join("qwen"), &settings.backend)
+                .provider(
+                    &state.client,
+                    &state.root.join("qwen"),
+                    &settings.local_model,
+                    &settings.backend,
+                )
                 .await?
         }
     };
@@ -2132,7 +2726,12 @@ async fn execute_chat_turn(
                 local_guard = Some(state.local.gate.lock().await);
                 provider = state
                     .local
-                    .provider(&state.client, &state.root.join("qwen"), &settings.backend)
+                    .provider(
+                        &state.client,
+                        &state.root.join("qwen"),
+                        &settings.local_model,
+                        &settings.backend,
+                    )
                     .await
                     .map_err(|local_error| format!("{} {local_error}", error.0))?;
                 let label = format!("{} · dự phòng", provider.model);
@@ -2161,6 +2760,8 @@ async fn execute_chat_turn(
             other => other.map_err(|e| {
                 if state.cancel_turn.load(Ordering::SeqCst) {
                     overlay::set_overlay(app, "hidden", "");
+                } else {
+                    diagnostics::log_event(&state.root, "ERROR", "chat", &e.0);
                 }
                 e.0
             })?,
@@ -2865,6 +3466,93 @@ async fn export_audit(app: AppHandle, state: State<'_, AppState>) -> Outcome<()>
     Ok(())
 }
 
+#[tauri::command]
+async fn export_diagnostics(app: AppHandle, state: State<'_, AppState>) -> Outcome<String> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let chosen = app
+        .dialog()
+        .file()
+        .set_title("Lưu báo cáo chẩn đoán Jarvis")
+        .add_filter("Báo cáo văn bản (.txt)", &["txt"])
+        .set_file_name(format!("jarvis-diagnostics-{ts}.txt"))
+        .blocking_save_file();
+    let Some(chosen) = chosen else {
+        return Ok(String::new());
+    };
+    let dest = chosen.into_path().map_err(|e| e.to_string())?;
+    let (
+        base_url,
+        has_cloud_key,
+        has_stt_key,
+        has_tts_key,
+        local_only,
+        fallback,
+        llm_backend,
+        local_model_id,
+        voice_settings,
+    ) = {
+        let p = state.profile.lock().unwrap();
+        (
+            p.settings.base_url.clone(),
+            !p.key.is_empty(),
+            !p.stt_key.is_empty(),
+            !p.tts_key.is_empty(),
+            p.settings.local_only,
+            p.settings.fallback,
+            p.settings.backend.clone(),
+            p.settings.local_model.clone(),
+            p.settings.voice.clone(),
+        )
+    };
+    let (workspace_count, active_workspace_name, active_cloud_model, active_workspace_tools) = {
+        let profile = state.profile.lock().unwrap();
+        let ws = state.workspaces.lock().unwrap();
+        let active = ws.active();
+        let name = ws
+            .entries()
+            .iter()
+            .find(|w| w.id == active)
+            .map(|w| w.name.clone())
+            .unwrap_or_else(|| "Mặc định".into());
+        let (model, tools_len) = ws
+            .config(active, &profile.settings)
+            .map(|c| (c.model, c.tools.len()))
+            .unwrap_or_default();
+        (ws.entries().len(), name, model, tools_len)
+    };
+    let mcp_servers = state.mcp.views(&state.root).unwrap_or_default();
+    let hk_warn = state.hotkey_warning.lock().unwrap().clone();
+    let root = state.root.clone();
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        let ctx = diagnostics::DiagnosticContext {
+            root: &root,
+            base_url: &base_url,
+            active_cloud_model: &active_cloud_model,
+            has_cloud_key,
+            has_stt_key,
+            has_tts_key,
+            local_only,
+            fallback,
+            llm_backend: &llm_backend,
+            local_model_id: &local_model_id,
+            voice_settings: &voice_settings,
+            workspace_count,
+            active_workspace_name: &active_workspace_name,
+            active_workspace_tools,
+            mcp_servers: &mcp_servers,
+            hotkey_warning: hk_warn.as_deref(),
+        };
+        diagnostics::build_diagnostic_report(&ctx)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    fs::write(&dest, report.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(format!("Đã xuất báo cáo chẩn đoán tới {}", dest.display()))
+}
+
 fn show(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -2905,7 +3593,7 @@ fn handle_ptt_pressed(app: AppHandle, voice_engine: Arc<voice::VoiceEngine>) {
         }
         return;
     }
-    if voice::load_pack(&state.root).is_none() {
+    if vcfg.stt_provider != "cloud" && voice::load_pack(&state.root).is_none() {
         let msg = "Chưa cài Gói giọng nói trong Cài đặt. Vẫn có thể chat bằng bàn phím.";
         overlay::set_overlay(&app, "error", msg);
         let _ = app.emit("voice-state", json!({"phase": "error", "detail": msg}));
@@ -2998,6 +3686,94 @@ fn handle_ptt_released(app: AppHandle, voice_engine: Arc<voice::VoiceEngine>) {
     }
 }
 
+async fn transcribe_speech(
+    state: &AppState,
+    wav: Vec<u8>,
+    language: &str,
+    backend: &str,
+    prompt: &str,
+) -> Outcome<(String, &'static str)> {
+    let (vcfg, main_url, local_only, cloud_key) = {
+        let profile = state.profile.lock().unwrap();
+        let vcfg = profile.settings.voice.clone();
+        let main_url = profile.settings.base_url.clone();
+        let local_only = profile.settings.local_only;
+        let key_bytes = if !profile.stt_key.is_empty() {
+            Some(profile.stt_key.clone())
+        } else if vcfg.stt_cloud_url.is_empty() && !profile.key.is_empty() {
+            Some(profile.key.clone())
+        } else {
+            None
+        };
+        let key_str = key_bytes
+            .and_then(|enc| dpapi(&enc, false).ok())
+            .and_then(|raw| String::from_utf8(raw).ok())
+            .unwrap_or_default();
+        (vcfg, main_url, local_only, key_str)
+    };
+
+    let _guard = state.voice.gate.lock().await;
+    if vcfg.stt_provider == "cloud" && !local_only {
+        let cloud_url = if vcfg.stt_cloud_url.is_empty() {
+            main_url
+        } else {
+            vcfg.stt_cloud_url.clone()
+        };
+        match state
+            .voice
+            .transcribe_cloud(
+                &state.client,
+                &cloud_url,
+                &cloud_key,
+                &vcfg.stt_cloud_model,
+                wav.clone(),
+                language,
+                prompt,
+            )
+            .await
+        {
+            Ok(text) => return Ok((text, "Cloud STT")),
+            Err(cloud_err) => {
+                diagnostics::log_event(&state.root, "WARN", "stt", &cloud_err);
+                if voice::load_pack(&state.root).is_some() {
+                    append_wake_log(
+                        &state.root,
+                        &format!("cloud_stt_fallback: {cloud_err}"),
+                    );
+                    let text = state
+                        .voice
+                        .transcribe(
+                            &state.client,
+                            &state.root,
+                            wav,
+                            language,
+                            backend,
+                            &vcfg.stt_local_model,
+                            prompt,
+                        )
+                        .await?;
+                    return Ok((text, "Local fallback"));
+                }
+                return Err(cloud_err);
+            }
+        }
+    }
+
+    let text = state
+        .voice
+        .transcribe(
+            &state.client,
+            &state.root,
+            wav,
+            language,
+            backend,
+            &vcfg.stt_local_model,
+            prompt,
+        )
+        .await?;
+    Ok((text, "Local Whisper"))
+}
+
 async fn process_captured_voice(app: &AppHandle, wav: Vec<u8>) {
     let state = app.state::<AppState>();
     let (ws_id, session_id, ws_cfg) = match active_workspace_and_session(&state) {
@@ -3020,20 +3796,15 @@ async fn process_captured_voice(app: &AppHandle, wav: Vec<u8>) {
         json!({"phase": "transcribing", "detail": "Đang nhận dạng giọng nói…"}),
     );
 
-    let transcript = {
-        let _guard = state.voice.gate.lock().await;
-        state
-            .voice
-            .transcribe(
-                &state.client,
-                &state.root,
-                wav,
-                &vcfg.language,
-                effective_backend,
-                &stt_prompt,
-            )
-            .await
-    };
+    let transcript = transcribe_speech(
+        &state,
+        wav,
+        &vcfg.language,
+        effective_backend,
+        &stt_prompt,
+    )
+    .await
+    .map(|(text, _)| text);
 
     let text = match transcript {
         Ok(t) if !t.trim().is_empty() => t,
@@ -3125,8 +3896,13 @@ fn spawn_background_voice_loops(app: AppHandle) {
                 tokio::time::sleep(Duration::from_millis(350)).await;
                 continue;
             }
-            // Pre-warm whisper-server once when wake word is enabled so the first "Jarvis" responds immediately.
-            if !warmed_up {
+            let use_oww = match vcfg.wake_engine.as_str() {
+                "openwakeword" => voice::resolve_oww_dir(&state.root).is_some(),
+                "whisper" => false,
+                _ => voice::resolve_oww_dir(&state.root).is_some(),
+            };
+            // Pre-warm whisper-server once when Whisper wake word (or local STT) is enabled.
+            if !warmed_up && (!use_oww || vcfg.stt_provider == "local") {
                 warmed_up = true;
                 let ws_low_vram = active_workspace_and_session(&state)
                     .map(|(_, _, c)| c.low_vram)
@@ -3138,8 +3914,9 @@ fn spawn_background_voice_loops(app: AppHandle) {
                 } else {
                     vcfg.stt_backend.clone()
                 };
+                let model_warm = vcfg.stt_local_model.clone();
                 let _ = tauri::async_runtime::spawn_blocking(move || {
-                    voice_warm.warmup_whisper(&root_warm, &backend_warm);
+                    voice_warm.warmup_whisper(&root_warm, &backend_warm, &model_warm);
                 })
                 .await;
             }
@@ -3175,82 +3952,123 @@ fn spawn_background_voice_loops(app: AppHandle) {
                 continue;
             }
 
-            // Continuous passive wake capture (30s window + 3s speech grace, 500ms pre-roll, adaptive VAD).
             state.voice.wake_restart_flag.store(false, Ordering::SeqCst);
-            let mic = vcfg.mic.clone();
-            let engine_ref = state.voice.clone();
-            let captured = tauri::async_runtime::spawn_blocking(move || {
-                voice::record_wake_candidate(
-                    &mic,
-                    &engine_ref.recording_active,
-                    &engine_ref.wake_restart_flag,
-                    Duration::from_secs(30),
-                )
-            })
-            .await;
-
-            let wav = match captured {
-                Ok(Ok(Some(wav))) => wav,
-                Ok(Ok(None)) => continue,
-                Ok(Err(err)) => {
-                    append_wake_log(&state.root, &format!("capture_err: {err}"));
-                    tokio::time::sleep(Duration::from_millis(600)).await;
-                    continue;
+            let remainder = if use_oww {
+                let mic = vcfg.mic.clone();
+                let root_oww = state.root.clone();
+                let engine_ref = state.voice.clone();
+                let oww_res = tauri::async_runtime::spawn_blocking(move || {
+                    engine_ref.wait_for_oww_wake(
+                        &root_oww,
+                        &mic,
+                        &engine_ref.recording_active,
+                        &engine_ref.wake_restart_flag,
+                        0.50,
+                        Duration::from_secs(45),
+                    )
+                })
+                .await;
+                match oww_res {
+                    Ok(Ok(Some(score))) => {
+                        append_wake_log(&state.root, &format!("oww_matched: score={score:.3}"));
+                        String::new()
+                    }
+                    Ok(Ok(None)) => continue,
+                    Ok(Err(err)) => {
+                        append_wake_log(&state.root, &format!("oww_err: {err}"));
+                        tokio::time::sleep(Duration::from_millis(800)).await;
+                        continue;
+                    }
+                    Err(err) => {
+                        append_wake_log(&state.root, &format!("oww_join_err: {err}"));
+                        continue;
+                    }
                 }
-                Err(err) => {
-                    append_wake_log(&state.root, &format!("capture_join_err: {err}"));
-                    continue;
-                }
-            };
-            if state.voice.recording_active.load(Ordering::SeqCst)
-                || (!vcfg.headphone_mode && state.voice.playback.is_speaking_or_cooling())
-            {
-                continue;
-            }
-            let ws_low_vram = active_workspace_and_session(&state)
-                .map(|(_, _, c)| c.low_vram)
-                .unwrap_or(false);
-            let backend = if ws_low_vram {
-                "cpu"
             } else {
-                vcfg.stt_backend.as_str()
-            };
-            // Pass single-word "Jarvis" prompt (without "Hey"): biases Whisper spelling toward "Jarvis".
-            let stt_started = std::time::Instant::now();
-            let transcript = {
-                let Ok(_guard) = state.voice.gate.try_lock() else {
+                // Continuous passive wake capture (30s window + 3s speech grace, 500ms pre-roll, adaptive VAD).
+                let mic = vcfg.mic.clone();
+                let engine_ref = state.voice.clone();
+                let captured = tauri::async_runtime::spawn_blocking(move || {
+                    voice::record_wake_candidate(
+                        &mic,
+                        &engine_ref.recording_active,
+                        &engine_ref.wake_restart_flag,
+                        Duration::from_secs(30),
+                    )
+                })
+                .await;
+
+                let wav = match captured {
+                    Ok(Ok(Some(wav))) => wav,
+                    Ok(Ok(None)) => continue,
+                    Ok(Err(err)) => {
+                        append_wake_log(&state.root, &format!("capture_err: {err}"));
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        continue;
+                    }
+                    Err(err) => {
+                        append_wake_log(&state.root, &format!("capture_join_err: {err}"));
+                        continue;
+                    }
+                };
+                if state.voice.recording_active.load(Ordering::SeqCst)
+                    || (!vcfg.headphone_mode && state.voice.playback.is_speaking_or_cooling())
+                {
+                    continue;
+                }
+                let ws_low_vram = active_workspace_and_session(&state)
+                    .map(|(_, _, c)| c.low_vram)
+                    .unwrap_or(false);
+                let backend = if ws_low_vram {
+                    "cpu"
+                } else {
+                    vcfg.stt_backend.as_str()
+                };
+                // Pass single-word "Jarvis" prompt (without "Hey"): biases Whisper spelling toward "Jarvis".
+                let stt_started = std::time::Instant::now();
+                let transcript = {
+                    let Ok(_guard) = state.voice.gate.try_lock() else {
+                        continue;
+                    };
+                    state
+                        .voice
+                        .transcribe(
+                            &state.client,
+                            &state.root,
+                            wav,
+                            &vcfg.language,
+                            backend,
+                            &vcfg.stt_local_model,
+                            "Jarvis",
+                        )
+                        .await
+                };
+                let stt_ms = stt_started.elapsed().as_millis();
+                let text = match transcript {
+                    Ok(t) => t,
+                    Err(err) => {
+                        append_wake_log(
+                            &state.root,
+                            &format!("stt_err ({stt_ms}ms, {backend}): {err}"),
+                        );
+                        continue;
+                    }
+                };
+                let Some(rem) = voice::extract_wake_command(&text) else {
+                    if !text.trim().is_empty() {
+                        append_wake_log(
+                            &state.root,
+                            &format!("ignored ({stt_ms}ms, {backend}): {text}"),
+                        );
+                    }
                     continue;
                 };
-                state
-                    .voice
-                    .transcribe(
-                        &state.client,
-                        &state.root,
-                        wav,
-                        &vcfg.language,
-                        backend,
-                        "Jarvis",
-                    )
-                    .await
+                append_wake_log(
+                    &state.root,
+                    &format!("matched ({stt_ms}ms, {backend}): {text} => {rem}"),
+                );
+                rem
             };
-            let stt_ms = stt_started.elapsed().as_millis();
-            let text = match transcript {
-                Ok(t) => t,
-                Err(err) => {
-                    append_wake_log(&state.root, &format!("stt_err ({stt_ms}ms, {backend}): {err}"));
-                    continue;
-                }
-            };
-            let Some(remainder) = voice::extract_wake_command(&text) else {
-                if !text.trim().is_empty() {
-                    append_wake_log(&state.root, &format!("ignored ({stt_ms}ms, {backend}): {text}"));
-                }
-                continue;
-            };
-            append_wake_log(
-                &state.root,
-                &format!("matched ({stt_ms}ms, {backend}): {text} => {remainder}"),
-            );
             state
                 .voice
                 .playback
@@ -3376,14 +4194,20 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_settings,
             save_settings,
+            complete_onboarding,
             scan_installed_apps,
             set_autostart,
             pick_file,
+            pick_folder,
             list_cloud_models,
             test_connection,
             install_local,
+            select_local_model,
             remove_local,
+            check_app_update,
+            install_app_update,
             import_voice_pack,
+            download_voice_component,
             remove_voice_pack,
             test_mic,
             test_tts,
@@ -3393,6 +4217,12 @@ fn main() {
             remove_mcp_server,
             import_mcp_json,
             test_mcp_server,
+            get_mcp_catalog,
+            install_mcp_runtime,
+            install_mcp_from_catalog,
+            discover_external_mcp,
+            import_external_mcp,
+            search_mcp_registry,
             voice_ptt,
             send_message,
             get_sessions,
@@ -3407,7 +4237,8 @@ fn main() {
             get_usage_summary,
             edit_workspace_resource,
             pick_document,
-            export_audit
+            export_audit,
+            export_diagnostics
         ])
         .setup(|app| {
             let root = app.path().local_data_dir()?.join("Jarvis");
@@ -3448,37 +4279,40 @@ fn main() {
                     }
                 });
             let mut loaded_workspaces = Workspaces::load(&root)?;
-            if let Ok(cfg) = loaded_workspaces.config(workspaces::DEFAULT_ID, &loaded_profile.settings) {
-                let need_apps = cfg.apps.is_empty();
-                let need_tools = cfg.tools_migrated < 3;
-                if need_apps || need_tools {
-                    let detected = if need_apps {
-                        windows_tools::discover_installed_apps()
-                    } else {
-                        BTreeMap::new()
-                    };
-                    let _ = loaded_workspaces.update_config(
-                        workspaces::DEFAULT_ID,
-                        &loaded_profile.settings,
-                        |c| {
-                            if c.apps.is_empty() {
-                                c.apps = detected;
-                            }
-                            if c.tools_migrated < 3 {
-                                for new_tool in TOOLS {
-                                    if !c.tools.iter().any(|t| t == new_tool) {
-                                        c.tools.push(new_tool.to_owned());
+            let all_ws_ids: Vec<u32> = loaded_workspaces.entries().iter().map(|w| w.id).collect();
+            for wid in all_ws_ids {
+                if let Ok(cfg) = loaded_workspaces.config(wid, &loaded_profile.settings) {
+                    let need_apps = wid == workspaces::DEFAULT_ID && cfg.apps.is_empty();
+                    let need_tools = cfg.tools_migrated < 4;
+                    if need_apps || need_tools {
+                        let detected = if need_apps {
+                            windows_tools::discover_installed_apps()
+                        } else {
+                            BTreeMap::new()
+                        };
+                        let _ = loaded_workspaces.update_config(
+                            wid,
+                            &loaded_profile.settings,
+                            |c| {
+                                if need_apps && c.apps.is_empty() {
+                                    c.apps = detected;
+                                }
+                                if c.tools_migrated < 4 {
+                                    for new_tool in TOOLS {
+                                        if !c.tools.iter().any(|t| t == new_tool) {
+                                            c.tools.push(new_tool.to_owned());
+                                        }
                                     }
+                                    if c.tools_migrated < 2 {
+                                        c.allow_clipboard = true;
+                                        c.allow_vision = true;
+                                    }
+                                    c.tools_migrated = 4;
                                 }
-                                if c.tools_migrated < 2 {
-                                    c.allow_clipboard = true;
-                                    c.allow_vision = true;
-                                }
-                                c.tools_migrated = 3;
-                            }
-                            Ok(())
-                        },
-                    );
+                                Ok(())
+                            },
+                        );
+                    }
                 }
             }
             let loaded_usage = assistant::UsageStore::load(&root);
@@ -3705,6 +4539,8 @@ mod tests {
                 ..Settings::default()
             },
             key: dpapi(b"fixture-key", true).unwrap(),
+            stt_key: Vec::new(),
+            tts_key: Vec::new(),
         };
         write_json(&profile_path, &beta).unwrap();
         let original_profile = fs::read(&profile_path).unwrap();
@@ -4368,6 +5204,212 @@ mod tests {
     }
 
     #[test]
+    fn mcp_catalog_and_runtime_preflight() {
+        let catalog = mcp::curated_catalog();
+        assert!(catalog.len() >= 8);
+        let mut seen = std::collections::HashSet::new();
+        for item in &catalog {
+            assert!(!item.id.is_empty());
+            assert_eq!(item.id, mcp::sanitize_id(&item.id));
+            assert!(seen.insert(item.id.clone()), "duplicate catalog id {}", item.id);
+            assert!(matches!(item.transport.as_str(), "stdio" | "http"));
+        }
+
+        let pw = mcp::build_catalog_install_input("playwright", &BTreeMap::new()).unwrap();
+        assert_eq!(pw.command, "npx");
+        assert_eq!(pw.transport, "stdio");
+
+        assert!(mcp::build_catalog_install_input("github", &BTreeMap::new()).is_err());
+        let mut gh_vals = BTreeMap::new();
+        gh_vals.insert(
+            "GITHUB_PERSONAL_ACCESS_TOKEN".into(),
+            "ghp_example_token".into(),
+        );
+        let gh = mcp::build_catalog_install_input("github", &gh_vals).unwrap();
+        assert_eq!(
+            gh.env.get("GITHUB_PERSONAL_ACCESS_TOKEN").map(String::as_str),
+            Some("ghp_example_token")
+        );
+
+        let mut fs_vals = BTreeMap::new();
+        fs_vals.insert("allowed_dir".into(), r"D:\Projects".into());
+        let fs_input = mcp::build_catalog_install_input("filesystem", &fs_vals).unwrap();
+        assert_eq!(fs_input.args.last().map(String::as_str), Some(r"D:\Projects"));
+
+        assert!(mcp::build_catalog_install_input("nonexistent", &BTreeMap::new()).is_err());
+
+        let _runtimes = mcp::detect_runtimes();
+    }
+
+    #[test]
+    fn mcp_external_discovery_and_registry_parser() {
+        let temp = tempfile::tempdir().unwrap();
+        let claude_cfg = temp.path().join("claude_desktop_config.json");
+        fs::write(
+            &claude_cfg,
+            r#"{
+                "mcpServers": {
+                    "GitHub": {
+                        "command": "npx",
+                        "args": ["-y", "@modelcontextprotocol/server-github"],
+                        "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "ghp_very_secret_abc" }
+                    },
+                    "RemoteApi": {
+                        "url": "https://mcp.example.com/mcp",
+                        "headers": { "Authorization": "Bearer secret_bearer_xyz" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let discovered = mcp::discover_external_mcp_in_paths(&[("Claude Desktop", claude_cfg.clone())]);
+        assert_eq!(discovered.len(), 2);
+        let serialized = serde_json::to_string(&discovered).unwrap();
+        assert!(!serialized.contains("ghp_very_secret_abc"));
+        assert!(!serialized.contains("secret_bearer_xyz"));
+        assert!(discovered.iter().any(|d| d.id == "github" && d.secret_keys == vec!["GITHUB_PERSONAL_ACCESS_TOKEN"]));
+
+        let filtered = mcp::load_external_mcp_entries_from_path(&claude_cfg, &["github".into()]).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "github");
+        assert_eq!(
+            filtered[0].env.get("GITHUB_PERSONAL_ACCESS_TOKEN").map(String::as_str),
+            Some("ghp_very_secret_abc")
+        );
+
+        let mock_registry = json!({
+            "servers": [
+                {
+                    "server": {
+                        "name": "io.github.modelcontextprotocol/github",
+                        "title": "GitHub Official",
+                        "description": "Manage GitHub repositories",
+                        "packages": [{
+                            "registryType": "npm",
+                            "identifier": "@modelcontextprotocol/server-github",
+                            "environmentVariables": [{
+                                "name": "GITHUB_PERSONAL_ACCESS_TOKEN",
+                                "description": "PAT token",
+                                "isRequired": true,
+                                "isSecret": true
+                            }]
+                        }]
+                    }
+                },
+                {
+                    "server": {
+                        "name": "io.github.modelcontextprotocol/fetch",
+                        "description": "Fetch web pages",
+                        "packages": [{
+                            "registryType": "pypi",
+                            "identifier": "mcp-server-fetch"
+                        }]
+                    }
+                },
+                {
+                    "server": {
+                        "name": "com.example/remote-docs",
+                        "title": "Remote Docs",
+                        "description": "Hosted MCP",
+                        "remotes": [{
+                            "type": "streamable-http",
+                            "url": "https://docs.example.com/mcp"
+                        }]
+                    }
+                },
+                {
+                    "server": {
+                        "name": "org/unsupported",
+                        "description": "OCI only",
+                        "packages": [{ "registryType": "oci", "identifier": "ghcr.io/foo/bar" }]
+                    }
+                }
+            ]
+        });
+
+        let parsed = mcp::parse_registry_servers_response(&mock_registry);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].id, "github");
+        assert_eq!(parsed[0].command, "npx");
+        assert_eq!(parsed[0].fields.len(), 1);
+        assert_eq!(parsed[0].fields[0].key, "GITHUB_PERSONAL_ACCESS_TOKEN");
+        assert_eq!(parsed[1].id, "fetch");
+        assert_eq!(parsed[1].command, "uvx");
+        assert_eq!(parsed[1].args, vec!["mcp-server-fetch"]);
+        assert_eq!(parsed[2].id, "remote-docs");
+        assert_eq!(parsed[2].transport, "http");
+        assert_eq!(parsed[2].url, "https://docs.example.com/mcp");
+    }
+
+    #[test]
+    fn local_model_catalog_ratings_and_resolution() {
+        let models = local::catalog();
+        assert!(models.len() >= 6);
+        let mut seen = std::collections::HashSet::new();
+        for m in &models {
+            assert!(seen.insert(m.id), "duplicate local model id {}", m.id);
+            assert!(
+                (1.0..=5.0).contains(&m.quality_score),
+                "invalid quality score for {}",
+                m.id
+            );
+            assert!(
+                (1.0..=5.0).contains(&m.speed_score),
+                "invalid speed score for {}",
+                m.id
+            );
+            assert!(m.url.starts_with("https://huggingface.co/"));
+            assert!(m.gguf.ends_with(".gguf"));
+        }
+        assert_eq!(local::resolve_model_id("gemma-3-4b"), "gemma-3-4b");
+        assert_eq!(local::resolve_model_id("llama-3.2-3b"), "llama-3.2-3b");
+        assert_eq!(local::resolve_model_id("unknown-model"), local::MODEL);
+    }
+
+    #[test]
+    fn updater_semver_and_manifest_parsing() {
+        assert!(updater::is_newer_version("0.1.0", "0.1.1"));
+        assert!(updater::is_newer_version("0.1.9", "0.2.0"));
+        assert!(updater::is_newer_version("v0.1.0", "v1.0.0"));
+        assert!(!updater::is_newer_version("0.1.0", "0.1.0"));
+        assert!(!updater::is_newer_version("0.2.0", "0.1.9"));
+
+        assert!(updater::validate_update_url("https://example.com/latest.json").is_ok());
+        assert!(updater::validate_update_url("http://127.0.0.1:8080/latest.json").is_ok());
+        assert!(updater::validate_update_url("http://example.com/latest.json").is_err());
+
+        let fake_sha = "a".repeat(64);
+        let gh = json!({
+            "tag_name": "v0.2.0",
+            "body": format!("Cải thiện MCP và STT\nSHA256: {fake_sha}"),
+            "published_at": "2026-11-28T07:00:00Z",
+            "assets": [
+                {
+                    "name": "Jarvis_0.2.0_x64-setup.exe",
+                    "browser_download_url": "https://github.com/ducanh040102/Jarvis-AI/releases/download/v0.2.0/Jarvis_0.2.0_x64-setup.exe",
+                    "size": 4500000
+                }
+            ]
+        });
+        let parsed_gh = updater::parse_update_manifest("0.1.0", &gh).unwrap();
+        assert!(parsed_gh.has_update);
+        assert_eq!(parsed_gh.latest_version, "0.2.0");
+        assert_eq!(parsed_gh.sha256.as_deref(), Some(fake_sha.as_str()));
+        assert_eq!(parsed_gh.asset_name, "Jarvis_0.2.0_x64-setup.exe");
+
+        let custom = json!({
+            "version": "0.1.5",
+            "url": "https://releases.example.com/Jarvis_0.1.5_x64-setup.exe",
+            "notes": "Hotfix"
+        });
+        let parsed_custom = updater::parse_update_manifest("0.1.0", &custom).unwrap();
+        assert!(parsed_custom.has_update);
+        assert_eq!(parsed_custom.latest_version, "0.1.5");
+        assert_eq!(parsed_custom.notes, "Hotfix");
+    }
+
+    #[test]
     fn dev_tools_sandbox_file_ops_search_and_destructive_blocklist() {
         let temp = tempfile::tempdir().unwrap();
         let ws_dir = temp.path().join("project");
@@ -4522,5 +5564,116 @@ mod tests {
             Some(20)
         )
         .is_err());
+    }
+
+    #[test]
+    fn onboarding_migration_tts_wav_decoder_and_diagnostics_redaction() {
+        // 1. Clean machine starts with onboarding_done == false; existing user with API key or local LLM auto-migrates to true
+        let clean_dir = tempfile::tempdir().unwrap();
+        let fresh_profile = read_profile(clean_dir.path()).unwrap();
+        assert!(!fresh_profile.settings.onboarding_done);
+
+        let local_dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(local_dir.path().join("qwen/runtime")).unwrap();
+        fs::write(local_dir.path().join("qwen/runtime/llama-server.exe"), b"mz").unwrap();
+        fs::write(
+            local_dir.path().join("qwen/Qwen3.5-4B-Q4_K_M.gguf"),
+            b"GGUF",
+        )
+        .unwrap();
+        let local_user = read_profile(local_dir.path()).unwrap();
+        assert!(local_user.settings.onboarding_done);
+
+        // 2. VoiceSettings TTS provider validation & Piper standalone discovery
+        let mut v = voice::VoiceSettings::default();
+        assert_eq!(v.tts_provider, "auto");
+        for mode in ["auto", "piper_standalone", "local_python", "cloud", "sapi"] {
+            v.tts_provider = mode.into();
+            assert!(v.validate().is_ok());
+        }
+        v.tts_provider = "invalid_engine".into();
+        assert!(v.validate().is_err());
+
+        let piper_root = tempfile::tempdir().unwrap();
+        let p_dir = piper_root.path().join("voice/piper");
+        fs::create_dir_all(&p_dir).unwrap();
+        fs::write(p_dir.join("piper.exe"), b"mz").unwrap();
+        fs::write(p_dir.join("vi_VN-vais1000-medium.onnx"), b"onnx").unwrap();
+        fs::write(
+            p_dir.join("vi_VN-vais1000-medium.onnx.json"),
+            r#"{"audio":{"sample_rate":22050}}"#,
+        )
+        .unwrap();
+        let p_status = voice::piper_standalone_status(piper_root.path());
+        assert!(p_status.has_exe);
+        assert!(p_status.has_vi);
+
+        // 3. WAV & streaming WAV (chunk_size = 0xFFFFFFFF) decoder for Cloud TTS
+        let orig_samples = vec![0i16, 1200, -1200, 16000, -16000, 42];
+        let wav = voice::encode_wav(24_000, &orig_samples);
+        let (sr, decoded) = voice::decode_wav_or_pcm(&wav, 22_050).unwrap();
+        assert_eq!(sr, 24_000);
+        assert_eq!(decoded, orig_samples);
+
+        // Simulate OpenAI /v1/audio/speech streaming WAV where data size is 0xFFFFFFFF
+        let mut streaming_wav = wav.clone();
+        streaming_wav[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+        let (sr2, decoded2) = voice::decode_wav_or_pcm(&streaming_wav, 22_050).unwrap();
+        assert_eq!(sr2, 24_000);
+        assert_eq!(decoded2, orig_samples);
+
+        // Reject JSON error body masquerading as PCM
+        assert!(voice::decode_wav_or_pcm(br#"{"error":"invalid_api_key"}"#, 24_000).is_err());
+
+        // 4. Diagnostics secret redaction, 512 KB rotation, and report generation
+        let dirty = concat!(
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.secret ",
+            "key1=sk-proj-AbCdEf1234567890XYZ ",
+            "pat=ghp_1234567890abcdefGHIJKL ",
+            "hf=hf_abcdef1234567890 ",
+            "url=https://admin:superpass123@api.example.com/v1 ",
+            "\"api_key\": \"my_custom_secret_999\""
+        );
+        let clean = diagnostics::redact_secrets(dirty);
+        assert!(!clean.contains("eyJhbGci"));
+        assert!(!clean.contains("sk-proj-AbCdEf"));
+        assert!(!clean.contains("ghp_123456"));
+        assert!(!clean.contains("hf_abcdef"));
+        assert!(!clean.contains("superpass123"));
+        assert!(!clean.contains("my_custom_secret_999"));
+        assert!(clean.contains("[REDACTED]"));
+
+        let diag_dir = tempfile::tempdir().unwrap();
+        let big_line = format!("Lỗi kết nối kèm khóa sk-secret1234567890abcdef {}", "x".repeat(4000));
+        for _ in 0..160 {
+            diagnostics::log_event(diag_dir.path(), "ERROR", "net", &big_line);
+        }
+        let log_path = diag_dir.path().join("diagnostics.log");
+        let meta = fs::metadata(&log_path).unwrap();
+        assert!(meta.len() <= diagnostics::MAX_LOG_BYTES);
+
+        let v_clean = voice::VoiceSettings::default();
+        let report = diagnostics::build_diagnostic_report(&diagnostics::DiagnosticContext {
+            root: diag_dir.path(),
+            base_url: "https://user:topsecret@api.openai.com/v1",
+            active_cloud_model: "gpt-4o",
+            has_cloud_key: true,
+            has_stt_key: false,
+            has_tts_key: false,
+            local_only: false,
+            fallback: true,
+            llm_backend: "auto",
+            local_model_id: local::MODEL,
+            voice_settings: &v_clean,
+            workspace_count: 1,
+            active_workspace_name: "Mặc định",
+            active_workspace_tools: TOOLS.len(),
+            mcp_servers: &[],
+            hotkey_warning: None,
+        })
+        .unwrap();
+        assert!(report.contains("JARVIS DESKTOP"));
+        assert!(!report.contains("sk-secret1234567890abcdef"));
+        assert!(!report.contains("topsecret"));
     }
 }

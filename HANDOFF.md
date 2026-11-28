@@ -4,7 +4,18 @@
 
 Đọc [kế hoạch phát triển v5](jarvis_development_plan_v5.md), [hướng dẫn desktop](desktop/README.md) và [báo cáo benchmark](docs/benchmarks.md).
 
-### Đã hoàn thiện trong phiên gần nhất (28/11/2026 — Hoàn thành trọn vẹn Lộ trình Jarvis v5: Mốc 8 → Mốc 12)
+### Đã hoàn thiện trong phiên gần nhất (28/11/2026 — Hoàn thành Kế hoạch Sẵn sàng Phát hành Rộng rãi Giai đoạn A → C)
+- **Giai đoạn A — Trải nghiệm hoàn hảo trên máy sạch:**
+  - **Onboarding Wizard 3 bước (`onboarding_done` + `<dialog id="onboarding-dialog">`):** Tự nhận diện người dùng cũ (`has_key || local_ready`), hiển thị hộp thoại 3 bước cho máy mới (có nút **Bỏ qua** mọi bước và nút mở lại trong Cài đặt): (1) Chọn Cloud API (kèm preset OpenAI/Groq/Gemini/OpenRouter + tải model) hoặc AI Cục bộ Offline (Llama 3.2 3B, Qwen 3.5 4B, Gemma 3 4B, Qwen 3.5 9B kèm thanh điểm Chất lượng/Tốc độ `/5` và tải trực tiếp), (2) Chọn Micro + Thử Mic + tải nhanh Whisper Small Q5_1 / GPU Vulkan + tải giọng Việt Piper, (3) Chọn tính cách + cách xưng hô + tạo sẵn Workspace mẫu.
+  - **TTS tiếng Việt Zero-Setup (`desktop/src-tauri/src/voice.rs`):** Bổ sung `tts_provider` (`auto | piper_standalone | local_python | cloud | sapi`), tải 1-click `piper.exe` Windows x64 standalone + `vi_VN-vais1000-medium.onnx` (và `en_US-lessac-medium.onnx`) chạy độc lập không cần Python, đồng thời hỗ trợ **Cloud TTS** chuẩn `/v1/audio/speech` (giải mã cả WAV chuẩn lẫn WAV streaming `0xFFFFFFFF`, bảo vệ khóa riêng bằng DPAPI).
+- **Giai đoạn B — Chẩn đoán lỗi & Tăng tốc phần cứng:**
+  - **Gói chẩn đoán lỗi 1-click (`desktop/src-tauri/src/diagnostics.rs`):** Ghi log vận hành tại `%LOCALAPPDATA%\Jarvis\diagnostics.log` tự xoay vòng tối đa **512 KB**, lọc sạch mọi chuỗi nhạy cảm (`Bearer`, `sk-`, `ghp_`, `hf_`, `api_key`, URL credentials) và bổ sung nút **Xuất báo cáo chẩn đoán** tạo tệp `.txt` đầy đủ cấu hình phần cứng/GPU DXGI/model/MCP/200 dòng log gần nhất.
+  - **Whisper STT hỗ trợ GPU đa hãng (Vulkan):** Cho phép tải 1-click bản `whisper-server.exe` kèm `ggml-vulkan.dll` chạy trên cả NVIDIA, AMD và Intel, tự động fallback về CPU (`--no-gpu`) khi cần.
+- **Giai đoạn C — Tự động hóa Phát hành & In-App Updater CI/CD:**
+  - Tạo script đồng bộ phiên bản `tools/bump-version.ps1` (và `.local/bump-version.ps1`) cập nhật đồng thời `package.json`, `tauri.conf.json`, `Cargo.toml`, `pyproject.toml`.
+  - Thiết lập `.github/workflows/release.yml` tự động chạy `npm run build` + `cargo test`, hỗ trợ ký số Authenticode qua GitHub Secrets, đóng gói NSIS installer `*-setup.exe`, xuất `latest.json` và đăng GitHub Release kèm mã `SHA256: <hash>` tương thích trực tiếp với `updater.rs`.
+
+### Các dấu mốc trước đó (Mốc 8 → Mốc 12)
 - **Mốc 8 — MCP Client chuẩn (`desktop/src-tauri/src/mcp.rs`) & Quản lý MCP Server:**
   - Xây dựng JSON-RPC 2.0 MCP Client hỗ trợ đầy đủ 2 transport: `stdio` (`CREATE_NO_WINDOW`, tự nhận diện shim `.cmd` của `npx`/`uvx`/`npm`, giữ kết nối sống theo pool, đọc cả JSON-line và `Content-Length`) và `Streamable HTTP / SSE` (hỗ trợ `Mcp-Session-Id`, custom auth headers và phản hồi JSON hoặc `text/event-stream`).
   - Lưu cấu hình tập trung tại `%LOCALAPPDATA%\Jarvis\mcp.json`, mã hóa toàn bộ biến môi trường (`env`) và `headers` nhạy cảm bằng **Windows DPAPI**.

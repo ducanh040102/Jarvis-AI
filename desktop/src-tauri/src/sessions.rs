@@ -124,6 +124,16 @@ impl Sessions {
         Ok(())
     }
 
+    pub fn active_info(&self) -> (u32, String) {
+        let title = self
+            .sessions
+            .iter()
+            .find(|s| s.id == self.active)
+            .map(|s| s.title.clone())
+            .unwrap_or_default();
+        (self.active, title)
+    }
+
     pub fn rename(&mut self, id: u32, title: String) -> Outcome<()> {
         self.session(id)?;
         let title = title.trim();
@@ -181,6 +191,49 @@ impl Sessions {
             .ok_or("Không tìm thấy phiên chat.")?;
         session.destination = Some(destination.clone());
         session.messages.extend_from_slice(messages);
+        if session.title == format!("Cuộc trò chuyện {}", session.id) {
+            if let Some(auto) = derive_session_title(&session.messages) {
+                session.title = auto;
+            }
+        }
         Ok(())
     }
+}
+
+fn derive_session_title(messages: &[Value]) -> Option<String> {
+    for msg in messages {
+        if msg["role"].as_str() != Some("user") {
+            continue;
+        }
+        let raw = if let Some(s) = msg["content"].as_str() {
+            s.to_owned()
+        } else if let Some(parts) = msg["content"].as_array() {
+            parts
+                .iter()
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            continue;
+        };
+        let cleaned = raw
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if cleaned.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = cleaned.chars().collect();
+        let title = if chars.len() > 44 {
+            format!("{}…", chars[..43].iter().collect::<String>().trim_end())
+        } else {
+            cleaned
+        };
+        return Some(title);
+    }
+    None
 }

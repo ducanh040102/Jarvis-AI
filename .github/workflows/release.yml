@@ -1,0 +1,166 @@
+name: Build & Release Jarvis Desktop
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Tag phiên bản phát hành thủ công (ví dụ v0.1.1 — để trống nếu chỉ kiểm tra build)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build NSIS Installer & Publish Release (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout mã nguồn
+        uses: actions/checkout@v4
+
+      - name: Thiết lập Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Thiết lập Rust Stable Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "desktop/src-tauri -> target"
+
+      - name: Kiểm tra đồng bộ phiên bản giữa Tag và cấu hình
+        shell: pwsh
+        run: |
+          $conf = Get-Content "desktop/src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $ver = $conf.version
+          $refTag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag_name }}" }
+          Write-Host "Phiên bản cấu hình: $ver | Tag: $refTag"
+          if ($refTag -and ($refTag.TrimStart('v', 'V') -ne $ver)) {
+            throw "Tag '$refTag' không khớp với version '$ver' trong tauri.conf.json! Hãy chạy tools/bump-version.ps1 trước khi tạo tag."
+          }
+
+      - name: Cài dependencies Frontend & Build TypeScript/Vite
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run build
+
+      - name: Chạy toàn bộ Rust Unit Tests
+        run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Cấu hình chứng chỉ Code Signing (tùy chọn nếu có Secret)
+        id: codesign
+        shell: pwsh
+        env:
+          CERT_B64: ${{ secrets.WINDOWS_CERTIFICATE_P12_BASE64 }}
+          CERT_PWD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:CERT_B64)) {
+            Write-Host "Chưa cấu hình secret WINDOWS_CERTIFICATE_P12_BASE64 — bỏ qua bước ký số Authenticode."
+            "has_cert=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            exit 0
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "jarvis-codesign.pfx"
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:CERT_B64))
+          "pfx_path=$pfxPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "has_cert=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Đóng gói bộ cài NSIS (Jarvis x64-setup.exe)
+        working-directory: desktop
+        run: npm run tauri -- build --bundles nsis
+
+      - name: Ký số bộ cài NSIS (nếu có chứng chỉ)
+        if: steps.codesign.outputs.has_cert == 'true'
+        shell: pwsh
+        env:
+          PFX_PATH: ${{ steps.codesign.outputs.pfx_path }}
+          CERT_PWD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          TIMESTAMP_URL: "http://timestamp.digicert.com"
+        run: |
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) { throw "Không tìm thấy signtool.exe trên runner." }
+          $installer = Get-ChildItem "desktop/src-tauri/target/release/bundle/nsis/*-setup.exe" |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          & $signtool sign /f "$env:PFX_PATH" /p "$env:CERT_PWD" /fd SHA256 /tr "$env:TIMESTAMP_URL" /td SHA256 $installer.FullName
+          Remove-Item -Force "$env:PFX_PATH" -ErrorAction SilentlyContinue
+
+      - name: Tính mã kiểm tra SHA-256 & tạo Manifest cập nhật tự động
+        id: artifact_meta
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem "desktop/src-tauri/target/release/bundle/nsis/*-setup.exe" |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $installer) {
+            throw "Không tìm thấy tệp *-setup.exe sau khi đóng gói NSIS."
+          }
+          $conf = Get-Content "desktop/src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $ver = $conf.version
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } elseif ("${{ inputs.tag_name }}") { "${{ inputs.tag_name }}" } else { "v$ver" }
+          $hash = (Get-FileHash -Path $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sizeBytes = $installer.Length
+          $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $repo = "${{ github.repository }}"
+          $downloadUrl = "https://github.com/$repo/releases/download/$tag/$($installer.Name)"
+
+          $latestManifest = [ordered]@{
+            version    = $ver
+            url        = $downloadUrl
+            sha256     = $hash
+            size_bytes = $sizeBytes
+            pub_date   = $pubDate
+            notes      = "Bản phát hành Jarvis Desktop $tag cho Windows x64."
+          }
+          $latestJsonPath = Join-Path $installer.DirectoryName "latest.json"
+          $latestManifest | ConvertTo-Json -Depth 4 | Set-Content -Path $latestJsonPath -Encoding UTF8
+
+          $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          $notes = @(
+            "## Jarvis Desktop $tag (Windows x64)"
+            ""
+            "- Trình cài đặt: ``$($installer.Name)`` ($([math]::Round($sizeBytes / 1MB, 2)) MB)"
+            "- Hỗ trợ cập nhật trực tiếp ngay trong ứng dụng (**Cài đặt → Cập nhật ứng dụng**)."
+            ""
+            "### Xác thực toàn vẹn (In-App Updater)"
+            "``SHA256: $hash``"
+          ) -join "`n"
+          Set-Content -Path $notesPath -Value $notes -Encoding UTF8
+
+          $installerPosix = $installer.FullName.Replace('\', '/')
+          $latestPosix = $latestJsonPath.Replace('\', '/')
+          $notesPosix = $notesPath.Replace('\', '/')
+          "installer_path=$installerPosix" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "latest_json=$latestPosix" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "notes_path=$notesPosix" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag_name=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Upload Build Artifacts (khi chạy thủ công kiểm thử)
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-windows-x64-nsis
+          path: |
+            ${{ steps.artifact_meta.outputs.installer_path }}
+            ${{ steps.artifact_meta.outputs.latest_json }}
+
+      - name: Đăng GitHub Release tự động
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.artifact_meta.outputs.tag_name }}
+          name: "Jarvis Desktop ${{ steps.artifact_meta.outputs.tag_name }}"
+          body_path: ${{ steps.artifact_meta.outputs.notes_path }}
+          generate_release_notes: true
+          files: |
+            ${{ steps.artifact_meta.outputs.installer_path }}
+            ${{ steps.artifact_meta.outputs.latest_json }}

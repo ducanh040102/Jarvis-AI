@@ -1321,3 +1321,650 @@ pub fn parse_mcp_servers_json(raw: &str) -> Outcome<Vec<McpServerInput>> {
     }
     Ok(out)
 }
+
+// ── Curated MCP Catalog & Runtime Preflight ───────────────────────────────────
+
+#[derive(Clone, Debug, Serialize)]
+pub struct McpRuntimeStatus {
+    pub npx: bool,
+    pub uvx: bool,
+    pub node: bool,
+    pub python: bool,
+    pub docker: bool,
+    pub winget: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct McpCatalogField {
+    pub key: String,
+    pub label: String,
+    /// "folder" | "file" | "env" | "header" | "arg"
+    pub kind: String,
+    pub placeholder: String,
+    pub required: bool,
+    pub secret: bool,
+    pub help_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct McpCatalogItem {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub description: String,
+    pub transport: String,
+    pub runtime: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub url: String,
+    pub fields: Vec<McpCatalogField>,
+    pub official: bool,
+}
+
+fn command_exists(program: &str) -> bool {
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    let lower = trimmed.to_ascii_lowercase();
+    let has_ext = lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat");
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let direct = dir.join(trimmed);
+        if direct.is_file() {
+            return true;
+        }
+        if !has_ext {
+            for ext in ["exe", "cmd", "bat"] {
+                if dir.join(format!("{trimmed}.{ext}")).is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn detect_runtimes() -> McpRuntimeStatus {
+    McpRuntimeStatus {
+        npx: command_exists("npx"),
+        uvx: command_exists("uvx"),
+        node: command_exists("node"),
+        python: command_exists("python"),
+        docker: command_exists("docker"),
+        winget: command_exists("winget"),
+    }
+}
+
+pub fn curated_catalog() -> Vec<McpCatalogItem> {
+    vec![
+        McpCatalogItem {
+            id: "filesystem".into(),
+            name: "Filesystem (Tệp cục bộ)".into(),
+            category: "Tệp & Dữ liệu".into(),
+            description: "Đọc, ghi, tìm kiếm và quản lý tệp an toàn trong thư mục được cấp phép.".into(),
+            transport: "stdio".into(),
+            runtime: "npx".into(),
+            command: "npx".into(),
+            args: vec!["-y".into(), "@modelcontextprotocol/server-filesystem".into()],
+            url: String::new(),
+            fields: vec![McpCatalogField {
+                key: "allowed_dir".into(),
+                label: "Thư mục được phép truy cập".into(),
+                kind: "folder".into(),
+                placeholder: r"Ví dụ: D:\Projects".into(),
+                required: true,
+                secret: false,
+                help_url: None,
+            }],
+            official: true,
+        },
+        McpCatalogItem {
+            id: "github".into(),
+            name: "GitHub".into(),
+            category: "Lập trình".into(),
+            description: "Tìm repo, đọc issue, Pull Request, tạo branch và quản lý code trên GitHub.".into(),
+            transport: "stdio".into(),
+            runtime: "npx".into(),
+            command: "npx".into(),
+            args: vec!["-y".into(), "@modelcontextprotocol/server-github".into()],
+            url: String::new(),
+            fields: vec![McpCatalogField {
+                key: "GITHUB_PERSONAL_ACCESS_TOKEN".into(),
+                label: "GitHub Personal Access Token".into(),
+                kind: "env".into(),
+                placeholder: "ghp_...".into(),
+                required: true,
+                secret: true,
+                help_url: Some("https://github.com/settings/tokens".into()),
+            }],
+            official: true,
+        },
+        McpCatalogItem {
+            id: "playwright".into(),
+            name: "Playwright (Trình duyệt)".into(),
+            category: "Web & Tìm kiếm".into(),
+            description: "Tự động mở trình duyệt, bấm nút, điền biểu mẫu và đọc nội dung web động.".into(),
+            transport: "stdio".into(),
+            runtime: "npx".into(),
+            command: "npx".into(),
+            args: vec!["-y".into(), "@playwright/mcp@latest".into()],
+            url: String::new(),
+            fields: Vec::new(),
+            official: true,
+        },
+        McpCatalogItem {
+            id: "fetch".into(),
+            name: "Fetch (Đọc trang web)".into(),
+            category: "Web & Tìm kiếm".into(),
+            description: "Tải nội dung URL và chuyển đổi sang Markdown sạch để model đọc nhanh.".into(),
+            transport: "stdio".into(),
+            runtime: "uvx".into(),
+            command: "uvx".into(),
+            args: vec!["mcp-server-fetch".into()],
+            url: String::new(),
+            fields: Vec::new(),
+            official: true,
+        },
+        McpCatalogItem {
+            id: "memory".into(),
+            name: "Memory (Đồ thị tri thức)".into(),
+            category: "Năng suất".into(),
+            description: "Lưu trữ thực thể và mối quan hệ dài hạn dưới dạng Knowledge Graph cục bộ.".into(),
+            transport: "stdio".into(),
+            runtime: "npx".into(),
+            command: "npx".into(),
+            args: vec!["-y".into(), "@modelcontextprotocol/server-memory".into()],
+            url: String::new(),
+            fields: Vec::new(),
+            official: true,
+        },
+        McpCatalogItem {
+            id: "sequential-thinking".into(),
+            name: "Sequential Thinking".into(),
+            category: "Lập trình".into(),
+            description: "Hỗ trợ suy luận từng bước có cấu trúc cho các bài toán thiết kế và gỡ lỗi phức tạp.".into(),
+            transport: "stdio".into(),
+            runtime: "npx".into(),
+            command: "npx".into(),
+            args: vec![
+                "-y".into(),
+                "@modelcontextprotocol/server-sequential-thinking".into(),
+            ],
+            url: String::new(),
+            fields: Vec::new(),
+            official: true,
+        },
+        McpCatalogItem {
+            id: "context7".into(),
+            name: "Context7 (Tài liệu thư viện)".into(),
+            category: "Lập trình".into(),
+            description: "Tra cứu tài liệu và ví dụ code mới nhất của các thư viện/framework phổ biến.".into(),
+            transport: "stdio".into(),
+            runtime: "npx".into(),
+            command: "npx".into(),
+            args: vec!["-y".into(), "@upstash/context7-mcp@latest".into()],
+            url: String::new(),
+            fields: Vec::new(),
+            official: false,
+        },
+        McpCatalogItem {
+            id: "brave-search".into(),
+            name: "Brave Search".into(),
+            category: "Web & Tìm kiếm".into(),
+            description: "Tìm kiếm web và tin tức trực tiếp qua Brave Search API.".into(),
+            transport: "stdio".into(),
+            runtime: "npx".into(),
+            command: "npx".into(),
+            args: vec!["-y".into(), "@modelcontextprotocol/server-brave-search".into()],
+            url: String::new(),
+            fields: vec![McpCatalogField {
+                key: "BRAVE_API_KEY".into(),
+                label: "Brave Search API Key".into(),
+                kind: "env".into(),
+                placeholder: "BSA...".into(),
+                required: true,
+                secret: true,
+                help_url: Some("https://brave.com/search/api/".into()),
+            }],
+            official: true,
+        },
+        McpCatalogItem {
+            id: "sqlite".into(),
+            name: "SQLite (Cơ sở dữ liệu)".into(),
+            category: "Tệp & Dữ liệu".into(),
+            description: "Truy vấn SQL, xem schema và phân tích dữ liệu từ tệp SQLite cục bộ.".into(),
+            transport: "stdio".into(),
+            runtime: "uvx".into(),
+            command: "uvx".into(),
+            args: vec!["mcp-server-sqlite".into(), "--db-path".into()],
+            url: String::new(),
+            fields: vec![McpCatalogField {
+                key: "db_path".into(),
+                label: "Đường dẫn tệp SQLite (.db / .sqlite)".into(),
+                kind: "file".into(),
+                placeholder: r"Ví dụ: D:\Data\app.db".into(),
+                required: true,
+                secret: false,
+                help_url: None,
+            }],
+            official: true,
+        },
+    ]
+}
+
+pub fn build_catalog_item_install_input(
+    item: &McpCatalogItem,
+    values: &BTreeMap<String, String>,
+) -> Outcome<McpServerInput> {
+    let mut args = item.args.clone();
+    let mut env = BTreeMap::new();
+    let mut headers = BTreeMap::new();
+
+    for field in &item.fields {
+        let val = values
+            .get(&field.key)
+            .map(|s| s.trim())
+            .unwrap_or("");
+        if field.required && val.is_empty() {
+            return Err(format!("Vui lòng nhập “{}”.", field.label));
+        }
+        if !val.is_empty() {
+            match field.kind.as_str() {
+                "env" => {
+                    env.insert(field.key.clone(), val.to_owned());
+                }
+                "header" => {
+                    headers.insert(field.key.clone(), val.to_owned());
+                }
+                "arg" | "folder" | "file" => {
+                    args.push(val.to_owned());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let id = sanitize_id(&item.id);
+    if id.is_empty() {
+        return Err("Mã định danh MCP từ danh mục không hợp lệ.".into());
+    }
+    Ok(McpServerInput {
+        id,
+        name: item.name.clone(),
+        transport: item.transport.clone(),
+        command: item.command.clone(),
+        args,
+        cwd: String::new(),
+        url: item.url.clone(),
+        env,
+        headers,
+        keep_existing_secrets: true,
+    })
+}
+
+pub fn build_catalog_install_input(
+    catalog_id: &str,
+    values: &BTreeMap<String, String>,
+) -> Outcome<McpServerInput> {
+    let target = catalog_id.trim();
+    let item = curated_catalog()
+        .into_iter()
+        .find(|it| it.id == target)
+        .ok_or_else(|| format!("Không tìm thấy MCP '{target}' trong danh mục gợi ý."))?;
+    build_catalog_item_install_input(&item, values)
+}
+
+pub async fn install_runtime_via_winget(runtime: &str) -> Outcome<String> {
+    let (pkg_id, display_name) = match runtime.trim().to_ascii_lowercase().as_str() {
+        "npx" | "node" => ("OpenJS.NodeJS.LTS", "Node.js LTS"),
+        "uvx" | "uv" => ("astral-sh.uv", "uv (Python/uvx)"),
+        _ => return Err("Runtime không được hỗ trợ cài tự động.".into()),
+    };
+
+    if !detect_runtimes().winget {
+        return Err(format!(
+            "Máy chưa có winget để tự cài {display_name}. Hãy tải và cài đặt thủ công rồi bấm “Quét lại”."
+        ));
+    }
+
+    let mut cmd = Command::new("winget");
+    cmd.args([
+        "install",
+        "--id",
+        pkg_id,
+        "-e",
+        "--accept-source-agreements",
+        "--accept-package-agreements",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true)
+    .creation_flags(CREATE_NO_WINDOW);
+
+    let output = tokio::time::timeout(Duration::from_secs(180), cmd.output())
+        .await
+        .map_err(|_| format!("Quá thời gian chờ (180s) khi cài đặt {display_name} qua winget."))?
+        .map_err(|e| format!("Không thể chạy winget để cài {display_name}: {e}"))?;
+
+    if output.status.success() {
+        return Ok(format!(
+            "Đã cài {display_name} qua winget. Nếu nút kiểm tra vẫn báo thiếu, hãy khởi động lại Jarvis để nhận PATH mới."
+        ));
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let detail = if !stderr.is_empty() { stderr } else { stdout };
+    let snippet: String = detail.chars().take(240).collect();
+    if snippet.is_empty() {
+        Err(format!("Cài {display_name} qua winget thất bại (mã {}).", output.status))
+    } else {
+        Err(format!("Cài {display_name} qua winget thất bại: {snippet}"))
+    }
+}
+
+// ── External Config Discovery & Official MCP Registry Search ──────────────────
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DiscoveredExternalMcp {
+    pub source: String,
+    pub source_path: String,
+    pub id: String,
+    pub name: String,
+    pub transport: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub url: String,
+    pub secret_keys: Vec<String>,
+}
+
+fn external_mcp_config_candidates() -> Vec<(&'static str, std::path::PathBuf)> {
+    let mut out = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|s| !s.is_empty()) {
+        let appdata = std::path::PathBuf::from(appdata);
+        out.push((
+            "Claude Desktop",
+            appdata.join("Claude").join("claude_desktop_config.json"),
+        ));
+        out.push(("VS Code", appdata.join("Code").join("User").join("mcp.json")));
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()) {
+        let home = std::path::PathBuf::from(home);
+        out.push(("Cursor", home.join(".cursor").join("mcp.json")));
+        out.push((
+            "Windsurf",
+            home.join(".codeium").join("windsurf").join("mcp_config.json"),
+        ));
+        out.push((
+            "Antigravity",
+            home.join(".gemini").join("antigravity").join("mcp_config.json"),
+        ));
+    }
+    out
+}
+
+pub fn discover_external_mcp_in_paths(
+    sources: &[(&str, std::path::PathBuf)],
+) -> Vec<DiscoveredExternalMcp> {
+    let mut found = Vec::new();
+    for (source, path) in sources {
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(entries) = parse_mcp_servers_json(&raw) else {
+            continue;
+        };
+        let source_path = path.to_string_lossy().into_owned();
+        for entry in entries {
+            let mut secret_keys: Vec<String> = entry.env.keys().cloned().collect();
+            secret_keys.extend(entry.headers.keys().cloned());
+            found.push(DiscoveredExternalMcp {
+                source: (*source).to_owned(),
+                source_path: source_path.clone(),
+                id: entry.id,
+                name: entry.name,
+                transport: entry.transport,
+                command: entry.command,
+                args: entry.args,
+                url: entry.url,
+                secret_keys,
+            });
+        }
+    }
+    found
+}
+
+pub fn discover_external_mcp() -> Vec<DiscoveredExternalMcp> {
+    discover_external_mcp_in_paths(&external_mcp_config_candidates())
+}
+
+pub fn load_external_mcp_entries_from_path(
+    path: &Path,
+    ids: &[String],
+) -> Outcome<Vec<McpServerInput>> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("Không đọc được tệp cấu hình '{}': {e}", path.display()))?;
+    let mut entries = parse_mcp_servers_json(&raw)?;
+    if !ids.is_empty() {
+        entries.retain(|entry| ids.iter().any(|id| id == &entry.id));
+    }
+    if entries.is_empty() {
+        return Err("Không tìm thấy MCP server phù hợp để nhập.".into());
+    }
+    Ok(entries)
+}
+
+pub fn load_external_mcp_entries(
+    source_path: &str,
+    ids: &[String],
+) -> Outcome<Vec<McpServerInput>> {
+    let req_path = Path::new(source_path.trim());
+    let req_canon = req_path.canonicalize().ok();
+    let allowed = external_mcp_config_candidates().into_iter().any(|(_, cand)| {
+        cand == req_path
+            || (req_canon.is_some() && cand.canonicalize().ok().as_ref() == req_canon.as_ref())
+    });
+    if !allowed {
+        return Err("Đường dẫn cấu hình không nằm trong danh sách ứng dụng được hỗ trợ.".into());
+    }
+    load_external_mcp_entries_from_path(req_path, ids)
+}
+
+pub fn parse_registry_servers_response(val: &Value) -> Vec<McpCatalogItem> {
+    let Some(servers) = val.get("servers").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    for entry in servers {
+        let srv = entry.get("server").unwrap_or(entry);
+        let raw_name = srv.get("name").and_then(Value::as_str).unwrap_or("").trim();
+        let short_name = raw_name.rsplit('/').next().unwrap_or(raw_name).trim();
+        let id = sanitize_id(short_name);
+        if id.is_empty() || !seen_ids.insert(id.clone()) {
+            continue;
+        }
+        let title = srv
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(short_name)
+            .chars()
+            .take(80)
+            .collect::<String>();
+        let description = srv
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .chars()
+            .take(220)
+            .collect::<String>();
+
+        let mut picked: Option<(String, String, String, Vec<String>, String, Vec<McpCatalogField>)> =
+            None;
+
+        if let Some(packages) = srv.get("packages").and_then(Value::as_array) {
+            for pkg in packages {
+                let reg_type = pkg
+                    .get("registryType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let identifier = pkg
+                    .get("identifier")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if identifier.is_empty() {
+                    continue;
+                }
+                let (runtime, command, args) = match reg_type.as_str() {
+                    "npm" => (
+                        "npx".to_owned(),
+                        "npx".to_owned(),
+                        vec!["-y".to_owned(), identifier.to_owned()],
+                    ),
+                    "pypi" => (
+                        "uvx".to_owned(),
+                        "uvx".to_owned(),
+                        vec![identifier.to_owned()],
+                    ),
+                    _ => continue,
+                };
+                let mut fields = Vec::new();
+                if let Some(env_vars) = pkg.get("environmentVariables").and_then(Value::as_array) {
+                    for ev in env_vars {
+                        let key = ev
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        if key.is_empty() {
+                            continue;
+                        }
+                        let desc = ev
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let required = ev
+                            .get("isRequired")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let secret = ev
+                            .get("isSecret")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        fields.push(McpCatalogField {
+                            key: key.to_owned(),
+                            label: key.to_owned(),
+                            kind: "env".into(),
+                            placeholder: desc.chars().take(80).collect(),
+                            required,
+                            secret,
+                            help_url: None,
+                        });
+                    }
+                }
+                picked = Some((
+                    "stdio".into(),
+                    runtime,
+                    command,
+                    args,
+                    String::new(),
+                    fields,
+                ));
+                break;
+            }
+        }
+
+        if picked.is_none() {
+            if let Some(remotes) = srv.get("remotes").and_then(Value::as_array) {
+                for rem in remotes {
+                    let url = rem
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if !url.is_empty() && validate_mcp_url(url).is_ok() {
+                        picked = Some((
+                            "http".into(),
+                            "http".into(),
+                            String::new(),
+                            Vec::new(),
+                            url.to_owned(),
+                            Vec::new(),
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+
+        let Some((transport, runtime, command, args, url, fields)) = picked else {
+            seen_ids.remove(&id);
+            continue;
+        };
+
+        out.push(McpCatalogItem {
+            id,
+            name: title,
+            category: "Official Registry".into(),
+            description,
+            transport,
+            runtime,
+            command,
+            args,
+            url,
+            fields,
+            official: true,
+        });
+    }
+
+    out
+}
+
+pub async fn search_official_registry(
+    client: &Client,
+    query: &str,
+    limit: usize,
+) -> Outcome<Vec<McpCatalogItem>> {
+    let limit_str = limit.clamp(1, 24).to_string();
+    let mut params = vec![("limit", limit_str.as_str()), ("version", "latest")];
+    let q = query.trim();
+    if !q.is_empty() {
+        params.push(("search", q));
+    }
+    let url = Url::parse_with_params("https://registry.modelcontextprotocol.io/v0.1/servers", &params)
+        .map_err(|e| format!("URL Registry không hợp lệ: {e}"))?;
+
+    let resp = client
+        .get(url)
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+        .map_err(|e| format!("Không thể kết nối Official MCP Registry: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("Official MCP Registry trả về mã lỗi HTTP {status}."));
+    }
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Phản hồi từ Official MCP Registry không hợp lệ: {e}"))?;
+    Ok(parse_registry_servers_response(&val))
+}

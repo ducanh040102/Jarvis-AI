@@ -39,12 +39,16 @@
       <div class="rail-footer">
         <button type="button" id="show-settings" class="nav-row"><span class="icon" aria-hidden="true">&#xE713;</span>Cài đặt</button>
         <div class="mode"><span aria-hidden="true"></span><div id="mode">Đang tải cấu hình</div></div>
+        <div id="status-badges" class="status-badges" aria-label="Trạng thái nhanh"></div>
       </div>
     </aside>
     <main>
       <section id="chat" class="chat">
         <header class="chat-header">
-          <h1 id="chat-title">Trò chuyện</h1>
+          <div class="header-left">
+            <button type="button" id="toggle-rail" class="icon-button" aria-label="Thu gọn hoặc mở thanh bên" title="Thu gọn / mở thanh bên"><span class="icon" aria-hidden="true">&#xE700;</span></button>
+            <h1 id="chat-title">Trò chuyện</h1>
+          </div>
           <div class="header-controls">
             <select id="quick-persona" class="persona-pill" aria-label="Chọn nhanh tính cách Jarvis" title="Đổi nhanh tính cách trò chuyện của Jarvis"></select>
             <button type="button" id="session-actions" class="icon-button" popovertarget="session-menu"
@@ -55,11 +59,43 @@
             <button type="button" id="delete-session" class="nav-row danger"><span class="icon" aria-hidden="true">&#xE74D;</span>Xóa cuộc trò chuyện</button>
           </div>
         </header>
+        <div id="app-update-banner" class="app-update-banner" hidden>
+          <span id="app-update-banner-text"></span>
+          <div class="mcp-chat-suggest-actions">
+            <button type="button" id="app-update-banner-install" class="primary">Cập nhật ngay</button>
+            <button type="button" id="app-update-banner-dismiss" class="secondary">Để sau</button>
+          </div>
+        </div>
         <div id="messages" role="log" aria-label="Hội thoại" aria-relevant="additions text">
           <div id="welcome">
             <img src="/src-tauri/icons/icon.png" width="44" height="44" alt="">
             <h2>Bạn cần Jarvis làm gì?</h2>
-            <button id="example" class="secondary">Kiểm tra CPU, RAM và GPU</button>
+            <p class="hint">Nhấn phím tắt, gọi “Jarvis” hoặc chọn nhanh một tác vụ bên dưới.</p>
+            <div class="welcome-grid">
+              <button type="button" id="example" class="welcome-card" data-prompt="Kiểm tra mức sử dụng CPU, RAM, GPU và dung lượng ổ đĩa hiện tại.">
+                <strong>Phần cứng &amp; Hệ thống</strong>
+                <span>Xem CPU, RAM, VRAM và ổ đĩa</span>
+              </button>
+              <button type="button" class="welcome-card" data-prompt="Kiểm tra trạng thái git và cấu trúc thư mục dự án hiện tại giúp tôi.">
+                <strong>Dev · File &amp; Terminal</strong>
+                <span>Đọc code, chạy lệnh, kiểm tra Git</span>
+              </button>
+              <button type="button" class="welcome-card" data-prompt="Liệt kê các cửa sổ đang mở và tóm tắt nhanh những gì đang hiển thị trên màn hình.">
+                <strong>Tự động hóa &amp; Vision</strong>
+                <span>Quản lý cửa sổ, UI &amp; nhìn màn hình</span>
+              </button>
+              <button type="button" class="welcome-card" data-prompt="Đặt hẹn giờ Pomodoro 25 phút và tạo danh sách việc cần làm hôm nay.">
+                <strong>Trợ lý cá nhân</strong>
+                <span>Hẹn giờ, ghi chú, bộ nhớ &amp; MCP</span>
+              </button>
+            </div>
+          </div>
+        </div>
+        <div id="mcp-chat-suggest" class="mcp-chat-suggest" hidden>
+          <span id="mcp-chat-suggest-text"></span>
+          <div class="mcp-chat-suggest-actions">
+            <button type="button" id="mcp-chat-suggest-action" class="primary"></button>
+            <button type="button" id="mcp-chat-suggest-dismiss" class="secondary" aria-label="Đóng gợi ý">×</button>
           </div>
         </div>
         <form id="composer">
@@ -78,7 +114,14 @@
       </section>
       <section id="settings" hidden>
         <header><h1>Cài đặt</h1><button type="button" class="secondary" id="show-chat">Về trò chuyện</button></header>
-        <fieldset id="themes">
+        <nav id="settings-tabs" class="settings-tabs" role="tablist" aria-label="Danh mục cài đặt">
+          <button type="button" role="tab" class="tab-btn" data-settings-tab="general" aria-selected="true">Chung &amp; AI</button>
+          <button type="button" role="tab" class="tab-btn" data-settings-tab="voice" aria-selected="false">Giọng nói</button>
+          <button type="button" role="tab" class="tab-btn" data-settings-tab="workspace" aria-selected="false">Workspace</button>
+          <button type="button" role="tab" class="tab-btn" data-settings-tab="mcp" aria-selected="false">MCP Servers</button>
+          <button type="button" role="tab" class="tab-btn" data-settings-tab="memory" aria-selected="false">Bộ nhớ &amp; Thống kê</button>
+        </nav>
+        <fieldset id="themes" data-tab="general">
           <legend>Chủ đề</legend>
           <div class="segments theme-options">
             <label><input type="radio" name="theme" value="light"><span class="theme-swatch swatch-light" aria-hidden="true"></span>Sáng</label>
@@ -88,7 +131,7 @@
           <p id="theme-status" class="status" role="status"></p>
         </fieldset>
         <form id="profile">
-          <fieldset>
+          <fieldset data-tab="general">
             <legend>Kết nối AI Cloud</legend>
             <label for="base-url">Base URL</label>
             <input id="base-url" type="url" placeholder="https://api.example.com/v1">
@@ -115,7 +158,7 @@
             </div>
             <p class="hint">Endpoint đã lưu nhận nội dung chat, lịch sử phiên và kết quả công cụ liên quan.</p>
           </fieldset>
-          <fieldset id="jarvis-persona">
+          <fieldset id="jarvis-persona" data-tab="memory">
             <legend>Tính cách đối thoại &amp; Bộ nhớ dài hạn</legend>
             <label for="persona-preset">Tính cách chủ đạo của Jarvis</label>
             <select id="persona-preset"></select>
@@ -154,7 +197,7 @@
             <ul id="memories" class="resource-list" aria-label="Danh sách bộ nhớ cá nhân"></ul>
             <p id="memory-status" class="status" role="status"></p>
           </fieldset>
-          <fieldset id="voice-settings">
+          <fieldset id="voice-settings" data-tab="voice">
             <legend>Giọng nói Việt–Anh &amp; Phím tắt</legend>
             <p id="voice-pack-status" class="hint"></p>
             <p id="hotkey-warning" class="status danger" hidden></p>
@@ -162,6 +205,60 @@
               <button type="button" id="import-voice-auto" class="secondary">Tự nhận gói cục bộ</button>
               <button type="button" id="import-voice-folder" class="secondary">Chọn thư mục gói</button>
               <button type="button" id="remove-voice" class="secondary">Gỡ gói giọng nói</button>
+            </div>
+            <label for="voice-download-pack">Tải gói Giọng đọc / STT / Wake Word 1-click (tự tải &amp; chạy ngay trên máy sạch, không cần Python)</label>
+            <div class="actions">
+              <select id="voice-download-pack">
+                <option value="piper_vi_standalone">Giọng đọc tiếng Việt Piper Standalone (~75 MB · Offline, không cần Python)</option>
+                <option value="piper_en_standalone">Giọng đọc tiếng Anh Piper Standalone (~65 MB · Offline, không cần Python)</option>
+                <option value="whisper_vulkan_gpu">Whisper Runtime GPU Vulkan (~28 MB · Tăng tốc NVIDIA / AMD / Intel)</option>
+                <option value="whisper_small_q5">Whisper Small Q5_1 (190 MB · Nhẹ &amp; nhanh cho mọi máy)</option>
+                <option value="whisper_turbo_q5">Whisper Large v3 Turbo Q5_0 (574 MB · Cân bằng)</option>
+                <option value="whisper_turbo_q8">Whisper Large v3 Turbo Q8_0 (874 MB · Nhanh &amp; nét)</option>
+                <option value="whisper_large_v3_q5">Whisper Large v3 Q5_0 (1,08 GB · Chuẩn song ngữ Việt–Anh nhất)</option>
+                <option value="openwakeword">openWakeWord ONNX (3,6 MB · Đánh thức “Hey Jarvis” &lt;80ms)</option>
+              </select>
+              <button type="button" id="download-voice-pack" class="secondary">Tải &amp; Cài gói</button>
+            </div>
+            <p id="voice-download-status" class="status" role="status"></p>
+            <label for="tts-provider">Nguồn giọng đọc phản hồi (TTS)</label>
+            <select id="tts-provider">
+              <option value="auto">Tự động (VieNeu/Python → Piper Standalone → Cloud TTS → Windows SAPI)</option>
+              <option value="piper_standalone">Piper Standalone (Offline 100% · Không cần Python)</option>
+              <option value="local_python">Gói Python cục bộ (VieNeu Hải Đăng / Piper)</option>
+              <option value="cloud">Cloud TTS (OpenAI-compatible /v1/audio/speech)</option>
+              <option value="sapi">Windows SAPI (Dự phòng hệ thống)</option>
+            </select>
+            <div id="tts-cloud-box" class="grid-two" hidden>
+              <div>
+                <label for="tts-cloud-url">Cloud TTS Base URL (tùy chọn)</label>
+                <input id="tts-cloud-url" type="url" autocomplete="off" placeholder="Để trống = dùng chung Base URL chính">
+              </div>
+              <div>
+                <label for="tts-cloud-model">Model Cloud TTS</label>
+                <input id="tts-cloud-model" list="tts-cloud-models" autocomplete="off" placeholder="tts-1">
+                <datalist id="tts-cloud-models">
+                  <option value="tts-1"></option>
+                  <option value="tts-1-hd"></option>
+                  <option value="gpt-4o-mini-tts"></option>
+                </datalist>
+              </div>
+              <div>
+                <label for="tts-cloud-voice">Giọng Cloud TTS (Voice ID)</label>
+                <input id="tts-cloud-voice" list="tts-cloud-voices" autocomplete="off" placeholder="alloy">
+                <datalist id="tts-cloud-voices">
+                  <option value="alloy"></option>
+                  <option value="nova"></option>
+                  <option value="echo"></option>
+                  <option value="onyx"></option>
+                  <option value="shimmer"></option>
+                  <option value="fable"></option>
+                </datalist>
+              </div>
+              <div>
+                <label for="tts-cloud-key">Cloud TTS API Key (tùy chọn)</label>
+                <input id="tts-cloud-key" type="password" autocomplete="off" placeholder="Để trống = dùng chung API key chính">
+              </div>
             </div>
             <span class="field-label" id="ptt-mode-label">Cơ chế nhấn phím nói</span>
             <div id="ptt-mode" class="segments" role="group" aria-labelledby="ptt-mode-label">
@@ -210,9 +307,51 @@
               <option value="off">Tắt tự động đọc</option>
             </select>
             <label class="check"><input id="voice-ducking" type="checkbox">Tự hạ nhỏ nhạc nền khi Jarvis nghe/nói (Audio Ducking)</label>
-            <label class="check"><input id="voice-wake" type="checkbox">Đánh thức rảnh tay “Hey Jarvis” chạy nền (Opt-in · Chống nhiễu)</label>
-            <label class="check"><input id="voice-headphone" type="checkbox">Đang đeo tai nghe (cho phép nói đè ngắt lời trực tiếp)</label>
+            <label class="check"><input id="voice-wake" type="checkbox">Đánh thức rảnh tay “Jarvis / Hey Jarvis” chạy nền (Opt-in · Chống nhiễu)</label>
             <div class="grid-two">
+              <div>
+                <label for="wake-engine">Bộ phát hiện từ đánh thức</label>
+                <select id="wake-engine">
+                  <option value="auto">Tự động (ưu tiên openWakeWord ONNX)</option>
+                  <option value="openwakeword">openWakeWord ONNX (&lt;80ms · “Hey Jarvis”)</option>
+                  <option value="whisper">Whisper (linh động mọi câu có “Jarvis”)</option>
+                </select>
+                <p id="oww-hint" class="hint"></p>
+              </div>
+              <div>
+                <span class="field-label" id="stt-provider-label">Nguồn nhận dạng giọng nói (STT)</span>
+                <div id="stt-provider" class="segments" role="group" aria-labelledby="stt-provider-label">
+                  <label><input type="radio" name="stt-provider" value="local" checked>Local (Whisper)</label>
+                  <label><input type="radio" name="stt-provider" value="cloud">Cloud (+ dự phòng Local)</label>
+                </div>
+              </div>
+            </div>
+            <div id="stt-cloud-box" class="grid-three" hidden>
+              <div>
+                <label for="stt-cloud-url">Cloud STT Base URL (tùy chọn)</label>
+                <input id="stt-cloud-url" type="url" autocomplete="off" placeholder="Để trống = dùng chung Base URL chính">
+              </div>
+              <div>
+                <label for="stt-cloud-model">Model Cloud STT</label>
+                <input id="stt-cloud-model" list="stt-cloud-models" autocomplete="off" placeholder="whisper-large-v3">
+                <datalist id="stt-cloud-models">
+                  <option value="whisper-large-v3"></option>
+                  <option value="whisper-large-v3-turbo"></option>
+                  <option value="gpt-4o-transcribe"></option>
+                  <option value="whisper-1"></option>
+                </datalist>
+              </div>
+              <div>
+                <label for="stt-cloud-key">Cloud STT API Key (tùy chọn)</label>
+                <input id="stt-cloud-key" type="password" autocomplete="off" placeholder="Để trống = dùng chung API key chính">
+              </div>
+            </div>
+            <label class="check"><input id="voice-headphone" type="checkbox">Đang đeo tai nghe (cho phép nói đè ngắt lời trực tiếp)</label>
+            <div class="grid-three">
+              <div>
+                <label for="stt-local-model">Model Whisper cục bộ</label>
+                <select id="stt-local-model"></select>
+              </div>
               <div>
                 <span class="field-label" id="stt-backend-label">Backend STT (Whisper)</span>
                 <div id="stt-backend" class="segments" role="group" aria-labelledby="stt-backend-label">
@@ -247,66 +386,102 @@
             </div>
             <p class="hint">Bấm vào ô phím tắt rồi nhấn tổ hợp phím mong muốn (Backspace để xóa). Chỉ văn bản chép lời mới gửi tới cloud.</p>
           </fieldset>
-          <fieldset id="mcp-settings">
+          <fieldset id="mcp-settings" data-tab="mcp">
             <legend>Kết nối MCP Servers (Dịch vụ ngoài)</legend>
-            <p class="hint">Khai báo tập trung 1 lần tại đây (biến môi trường &amp; header bí mật được mã hóa bằng Windows DPAPI), sau đó bật/tắt riêng từng MCP server cho mỗi Workspace ở bên dưới.</p>
-            <div class="grid-three">
-              <div>
-                <label for="mcp-name">Tên hiển thị</label>
-                <input id="mcp-name" maxlength="80" placeholder="Ví dụ: GitHub, Playwright, Notion…">
-              </div>
-              <div>
-                <label for="mcp-id">Mã ID (tùy chọn)</label>
-                <input id="mcp-id" maxlength="40" placeholder="Tự tạo từ tên nếu để trống">
-              </div>
-              <div>
-                <label for="mcp-transport">Giao thức (Transport)</label>
-                <select id="mcp-transport">
-                  <option value="stdio">Tiến trình cục bộ (stdio)</option>
-                  <option value="http">Streamable HTTP / SSE</option>
-                </select>
-              </div>
-            </div>
-            <div id="mcp-stdio-fields">
-              <div class="grid-two">
-                <div>
-                  <label for="mcp-command">Lệnh khởi chạy (Command)</label>
-                  <input id="mcp-command" placeholder="Ví dụ: npx, uvx, node, python…">
-                </div>
-                <div>
-                  <label for="mcp-args">Tham số (Args — cách nhau bởi dấu cách hoặc phẩy)</label>
-                  <input id="mcp-args" placeholder="Ví dụ: -y @modelcontextprotocol/server-github">
-                </div>
-              </div>
-              <label for="mcp-cwd">Thư mục làm việc (CWD — tùy chọn)</label>
-              <input id="mcp-cwd" placeholder="Để trống nếu dùng mặc định">
-              <label for="mcp-env">Biến môi trường bí mật (mỗi dòng KEY=VALUE · mã hóa DPAPI)</label>
-              <textarea id="mcp-env" rows="2" placeholder="GITHUB_PERSONAL_ACCESS_TOKEN=ghp_..."></textarea>
-            </div>
-            <div id="mcp-http-fields" hidden>
-              <label for="mcp-url">URL MCP Server (HTTPS hoặc HTTP localhost)</label>
-              <input id="mcp-url" type="url" placeholder="https://mcp.example.com/mcp">
-              <label for="mcp-headers">Headers xác thực (mỗi dòng Header: Value · mã hóa DPAPI)</label>
-              <textarea id="mcp-headers" rows="2" placeholder="Authorization: Bearer sk-..."></textarea>
-            </div>
-            <p id="mcp-secret-hint" class="hint" hidden></p>
-            <div class="actions">
-              <button type="button" id="save-mcp" class="secondary">Lưu MCP Server</button>
-              <button type="button" id="clear-mcp-form" class="secondary">Làm mới form</button>
-              <button type="button" id="open-mcp-json" class="secondary">Dán JSON mcpServers</button>
-            </div>
-            <div id="mcp-json-box" class="mcp-json-box" hidden>
-              <label for="mcp-json-input">Dán cấu hình JSON (tương thích Claude Desktop / Cursor / Antigravity)</label>
-              <textarea id="mcp-json-input" rows="5" placeholder='{"mcpServers": {"github": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"], "env": {"GITHUB_PERSONAL_ACCESS_TOKEN": "..."}}}}'></textarea>
+            <p class="hint">Chọn cài nhanh MCP từ danh mục gợi ý bên dưới (1-click, tự kiểm tra &amp; bật cho Workspace) hoặc khai báo thủ công. Bí mật được mã hóa bằng Windows DPAPI.</p>
+            <div id="mcp-runtime-bar" class="mcp-runtime-bar">
+              <div id="mcp-runtime-badges" class="mcp-runtime-badges"></div>
               <div class="actions">
-                <button type="button" id="import-mcp-btn" class="primary">Nhập cấu hình JSON</button>
-                <button type="button" id="cancel-mcp-json" class="secondary">Đóng</button>
+                <button type="button" id="discover-external-mcp" class="secondary">Quét Claude / Cursor / VS Code</button>
+                <button type="button" id="refresh-mcp-catalog" class="secondary">Quét lại</button>
               </div>
             </div>
+            <div id="mcp-external-box" class="mcp-json-box" hidden>
+              <div class="mcp-card-head">
+                <strong>MCP phát hiện từ ứng dụng khác</strong>
+                <button type="button" id="close-external-mcp" class="secondary">Đóng</button>
+              </div>
+              <p class="hint">Nhập nhanh 1-click và tự động mã hóa token/env bằng Windows DPAPI.</p>
+              <ul id="mcp-external-list" class="resource-list"></ul>
+            </div>
+            <div class="mcp-search-row">
+              <input id="mcp-catalog-search" type="search" placeholder="Tìm MCP gợi ý hoặc nhập từ khóa tìm trên Registry chính thức…">
+              <button type="button" id="search-mcp-registry" class="secondary">Tìm trên Registry</button>
+              <button type="button" id="reset-mcp-catalog" class="secondary" hidden>Danh mục gợi ý</button>
+            </div>
+            <div id="mcp-catalog-grid" class="mcp-catalog-grid"></div>
+            <div id="mcp-install-panel" class="mcp-json-box" hidden>
+              <strong id="mcp-install-title"></strong>
+              <p id="mcp-install-desc" class="hint"></p>
+              <p id="mcp-install-runtime-note" class="hint" hidden></p>
+              <div id="mcp-install-fields"></div>
+              <label class="check"><input id="mcp-install-enable-ws" type="checkbox" checked>Bật ngay cho Workspace hiện tại</label>
+              <label class="check"><input id="mcp-install-verify" type="checkbox" checked>Tự động kiểm tra &amp; tải danh sách công cụ ngay</label>
+              <div class="actions">
+                <button type="button" id="confirm-mcp-install" class="primary">Cài đặt &amp; Lưu</button>
+                <button type="button" id="cancel-mcp-install" class="secondary">Đóng</button>
+              </div>
+            </div>
+            <details id="mcp-manual-details" class="tool-timeline">
+              <summary>Cấu hình thủ công hoặc dán JSON mcpServers</summary>
+              <div class="grid-three">
+                <div>
+                  <label for="mcp-name">Tên hiển thị</label>
+                  <input id="mcp-name" maxlength="80" placeholder="Ví dụ: GitHub, Playwright, Notion…">
+                </div>
+                <div>
+                  <label for="mcp-id">Mã ID (tùy chọn)</label>
+                  <input id="mcp-id" maxlength="40" placeholder="Tự tạo từ tên nếu để trống">
+                </div>
+                <div>
+                  <label for="mcp-transport">Giao thức (Transport)</label>
+                  <select id="mcp-transport">
+                    <option value="stdio">Tiến trình cục bộ (stdio)</option>
+                    <option value="http">Streamable HTTP / SSE</option>
+                  </select>
+                </div>
+              </div>
+              <div id="mcp-stdio-fields">
+                <div class="grid-two">
+                  <div>
+                    <label for="mcp-command">Lệnh khởi chạy (Command)</label>
+                    <input id="mcp-command" placeholder="Ví dụ: npx, uvx, node, python…">
+                  </div>
+                  <div>
+                    <label for="mcp-args">Tham số (Args — cách nhau bởi dấu cách hoặc phẩy)</label>
+                    <input id="mcp-args" placeholder="Ví dụ: -y @modelcontextprotocol/server-github">
+                  </div>
+                </div>
+                <label for="mcp-cwd">Thư mục làm việc (CWD — tùy chọn)</label>
+                <input id="mcp-cwd" placeholder="Để trống nếu dùng mặc định">
+                <label for="mcp-env">Biến môi trường bí mật (mỗi dòng KEY=VALUE · mã hóa DPAPI)</label>
+                <textarea id="mcp-env" rows="2" placeholder="GITHUB_PERSONAL_ACCESS_TOKEN=ghp_..."></textarea>
+              </div>
+              <div id="mcp-http-fields" hidden>
+                <label for="mcp-url">URL MCP Server (HTTPS hoặc HTTP localhost)</label>
+                <input id="mcp-url" type="url" placeholder="https://mcp.example.com/mcp">
+                <label for="mcp-headers">Headers xác thực (mỗi dòng Header: Value · mã hóa DPAPI)</label>
+                <textarea id="mcp-headers" rows="2" placeholder="Authorization: Bearer sk-..."></textarea>
+              </div>
+              <p id="mcp-secret-hint" class="hint" hidden></p>
+              <div class="actions">
+                <button type="button" id="save-mcp" class="secondary">Lưu MCP Server</button>
+                <button type="button" id="clear-mcp-form" class="secondary">Làm mới form</button>
+                <button type="button" id="open-mcp-json" class="secondary">Dán JSON mcpServers</button>
+              </div>
+              <div id="mcp-json-box" class="mcp-json-box" hidden>
+                <label for="mcp-json-input">Dán cấu hình JSON (tương thích Claude Desktop / Cursor / Antigravity)</label>
+                <textarea id="mcp-json-input" rows="5" placeholder='{"mcpServers": {"github": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"], "env": {"GITHUB_PERSONAL_ACCESS_TOKEN": "..."}}}}'></textarea>
+                <div class="actions">
+                  <button type="button" id="import-mcp-btn" class="primary">Nhập cấu hình JSON</button>
+                  <button type="button" id="cancel-mcp-json" class="secondary">Đóng</button>
+                </div>
+              </div>
+            </details>
             <p id="mcp-status" class="status" role="status"></p>
             <ul id="mcp-list" class="resource-list" aria-label="Danh sách MCP Servers đã khai báo"></ul>
           </fieldset>
-          <fieldset id="workspace-profile">
+          <fieldset id="workspace-profile" data-tab="workspace">
             <legend>Cấu hình riêng &amp; Quyền riêng tư của Workspace</legend>
             <div class="grid-two">
               <div>
@@ -339,9 +514,10 @@
               <button type="button" id="scan-apps" class="secondary">Quét thư mục ứng dụng</button>
             </div>
             <p id="apps-status" class="status" role="status"></p>
-            <ul id="apps" class="resource-list" aria-label="Danh sách ứng dụng được phép"></ul>
+            <input id="app-search" type="search" autocomplete="off" placeholder="Lọc nhanh ứng dụng theo tên…">
+            <ul id="apps" class="resource-list apps-scroll" aria-label="Danh sách ứng dụng được phép"></ul>
           </fieldset>
-          <fieldset id="workspace-resources">
+          <fieldset id="workspace-resources" data-tab="workspace">
             <legend>Thư mục và skills</legend>
             <p class="hint">Chỉ có thể đính kèm tệp văn bản từ thư mục được cấp quyền. Skill được nhập từ thư mục chứa SKILL.md.</p>
             <div class="actions">
@@ -352,7 +528,7 @@
             <ul id="skills" class="resource-list" aria-label="Skills của workspace"></ul>
             <p id="workspace-status" class="status" role="status"></p>
           </fieldset>
-          <fieldset id="usage-panel">
+          <fieldset id="usage-panel" data-tab="memory">
             <legend>Thống kê Token &amp; Ước tính chi phí</legend>
             <div class="usage-cards">
               <div class="usage-card"><span>Lượt vừa rồi</span><strong id="usage-turn">0</strong></div>
@@ -373,10 +549,11 @@
               </div>
             </div>
           </fieldset>
-          <fieldset>
-            <legend>Qwen3.5 4B (Dự phòng &amp; Offline)</legend>
-            <label class="check"><input id="fallback" type="checkbox">Dùng dự phòng khi cloud lỗi</label>
-            <label class="check"><input id="local-only" type="checkbox">Chỉ dùng Qwen cục bộ</label>
+          <fieldset data-tab="general">
+            <legend>Model AI cục bộ (Dự phòng &amp; Offline)</legend>
+            <p class="hint">Chọn và tải model chạy trực tiếp trên máy (đánh giá Chất lượng &amp; Tốc độ trên thang điểm 5). Có thể cài nhiều model cùng lúc và chuyển đổi nhanh.</p>
+            <label class="check"><input id="fallback" type="checkbox">Dùng model cục bộ dự phòng khi cloud lỗi</label>
+            <label class="check"><input id="local-only" type="checkbox">Chỉ dùng model cục bộ (Offline)</label>
             <span class="field-label" id="backend-label">Backend</span>
             <div id="backend" class="segments" role="group" aria-labelledby="backend-label">
               <label><input type="radio" name="backend" value="auto" checked>Tự động</label>
@@ -384,20 +561,41 @@
               <label><input type="radio" name="backend" value="vulkan">Vulkan</label>
             </div>
             <p id="local-status" class="hint"></p>
-            <div class="actions"><button type="button" id="install" class="secondary">Tải Qwen</button><button type="button" id="import" class="secondary">Chọn tệp GGUF</button><button type="button" id="test-local" class="secondary">Thử Qwen</button><button type="button" id="remove" class="secondary">Gỡ gói</button></div>
+            <div id="local-models-grid" class="local-models-grid"></div>
+            <div class="actions"><button type="button" id="test-local" class="secondary">Thử model đang chọn</button><button type="button" id="remove" class="secondary danger">Gỡ toàn bộ gói cục bộ</button></div>
           </fieldset>
-          <fieldset>
+          <fieldset data-tab="general">
+            <legend>Cập nhật ứng dụng (In-App)</legend>
+            <p class="hint">Phiên bản hiện tại: <strong id="app-version-label">v0.1.0</strong>. Khi có bản mới, Jarvis tự tải và cập nhật ngay trong ứng dụng mà không mất dữ liệu hay phải gỡ cài lại.</p>
+            <label class="check"><input id="auto-check-updates" type="checkbox" checked>Tự kiểm tra cập nhật khi mở Jarvis</label>
+            <label for="update-url">Nguồn cập nhật tùy chọn (để trống dùng GitHub Releases mặc định)</label>
+            <input id="update-url" type="url" placeholder="https://api.github.com/repos/ducanh040102/Jarvis-AI/releases/latest">
+            <div class="actions">
+              <button type="button" id="check-update-btn" class="secondary">Kiểm tra cập nhật</button>
+              <button type="button" id="install-update-btn" class="primary" hidden>Cài bản cập nhật mới</button>
+            </div>
+            <p id="update-status" class="status" role="status"></p>
+            <pre id="update-notes" class="update-notes" hidden></pre>
+          </fieldset>
+          <fieldset data-tab="general">
             <legend>Khay hệ thống</legend>
             <label class="check"><input id="background" type="checkbox">Thu về khay khi đóng cửa sổ</label>
             <label class="check"><input id="autostart" type="checkbox">Khởi động cùng Windows</label>
           </fieldset>
           <div class="save-bar">
-            <button class="primary">Lưu tất cả cài đặt</button><button type="button" id="audit" class="secondary">Xuất nhật ký</button>
+            <button class="primary">Lưu tất cả cài đặt</button>
+            <button type="button" id="export-diagnostics" class="secondary">Xuất báo cáo chẩn đoán</button>
+            <button type="button" id="audit" class="secondary">Xuất nhật ký</button>
+            <button type="button" id="reopen-onboarding" class="secondary">Thiết lập nhanh (3 bước)</button>
             <p class="status" id="settings-status" role="status"></p>
           </div>
         </form>
       </section>
     </main>
+  </div>
+  <div id="session-context-menu" class="command-menu context-menu" hidden>
+    <button type="button" id="ctx-rename-session" class="nav-row"><span class="icon" aria-hidden="true">&#xE70F;</span>Đổi tên</button>
+    <button type="button" id="ctx-delete-session" class="nav-row danger"><span class="icon" aria-hidden="true">&#xE74D;</span>Xóa cuộc trò chuyện</button>
   </div>
   <dialog id="workspace-dialog" aria-labelledby="workspace-dialog-title">
     <form id="workspace-dialog-form" method="dialog">
@@ -423,6 +621,105 @@
         <button type="submit" class="primary" id="confirm-session-edit"></button>
       </div>
     </form>
+  </dialog>
+  <dialog id="onboarding-dialog" class="onboarding-dialog" aria-labelledby="ob-title">
+    <div class="ob-header">
+      <div class="ob-brand">
+        <img src="/src-tauri/icons/icon.png" width="32" height="32" alt="">
+        <div>
+          <h2 id="ob-title">Thiết lập nhanh Jarvis</h2>
+          <p class="hint ob-sub">Hoàn tất trong 1–2 phút · Bạn có thể bỏ qua bất kỳ bước nào</p>
+        </div>
+      </div>
+      <button type="button" id="ob-skip-top" class="secondary">Bỏ qua</button>
+    </div>
+    <div class="ob-steps" aria-label="Tiến độ thiết lập">
+      <span class="ob-step-pill" data-ob-pill="1">1. Bộ não AI</span>
+      <span class="ob-step-pill" data-ob-pill="2">2. Giọng nói Việt–Anh</span>
+      <span class="ob-step-pill" data-ob-pill="3">3. Cá nhân hóa</span>
+    </div>
+
+    <div id="ob-step-1" class="ob-body">
+      <div id="ob-ai-mode" class="segments" role="group" aria-label="Chọn nguồn AI">
+        <label><input type="radio" name="ob-ai-mode" value="cloud" checked>Cloud API (Nhanh · Không tốn RAM)</label>
+        <label><input type="radio" name="ob-ai-mode" value="local">AI Cục bộ Offline (Miễn phí · Riêng tư)</label>
+      </div>
+      <div id="ob-cloud-pane" class="ob-box">
+        <div class="ob-presets">
+          <span class="hint">Chọn nhanh:</span>
+          <button type="button" class="secondary ob-preset-btn" data-url="https://api.openai.com/v1">OpenAI</button>
+          <button type="button" class="secondary ob-preset-btn" data-url="https://api.groq.com/openai/v1">Groq</button>
+          <button type="button" class="secondary ob-preset-btn" data-url="https://generativelanguage.googleapis.com/v1beta/openai">Gemini</button>
+          <button type="button" class="secondary ob-preset-btn" data-url="https://openrouter.ai/api/v1">OpenRouter</button>
+        </div>
+        <label for="ob-base-url">Base URL (tương thích OpenAI)</label>
+        <input id="ob-base-url" type="url" placeholder="https://api.openai.com/v1">
+        <label for="ob-api-key">API Key (mã hóa an toàn bằng Windows DPAPI)</label>
+        <input id="ob-api-key" type="password" autocomplete="off" placeholder="sk-...">
+        <label for="ob-model">Model ID</label>
+        <div class="actions">
+          <input id="ob-model" autocomplete="off" placeholder="Ví dụ: gpt-4o-mini, gemini-2.5-flash…">
+          <button type="button" id="ob-fetch-models" class="secondary">Tải danh sách model</button>
+        </div>
+        <select id="ob-model-picker" hidden aria-label="Chọn model từ danh sách"></select>
+      </div>
+      <div id="ob-local-pane" class="ob-box" hidden>
+        <p class="hint">Tải trực tiếp model GGUF + runtime `llama-server.exe` (tự nhận GPU Vulkan hoặc CPU):</p>
+        <div id="ob-local-cards" class="ob-tier-grid"></div>
+      </div>
+      <p id="ob-step1-status" class="status" role="status"></p>
+    </div>
+
+    <div id="ob-step-2" class="ob-body" hidden>
+      <div class="ob-box">
+        <label for="ob-mic">Chọn Microphone</label>
+        <div class="actions">
+          <select id="ob-mic"></select>
+          <button type="button" id="ob-test-mic" class="secondary">Thử Mic (2,5s)</button>
+        </div>
+        <span class="field-label">Nhận dạng giọng nói (STT)</span>
+        <div id="ob-stt-mode" class="segments" role="group" aria-label="Nguồn STT">
+          <label><input type="radio" name="ob-stt-mode" value="local" checked>Whisper Offline</label>
+          <label><input type="radio" name="ob-stt-mode" value="cloud">Cloud STT (dùng API key)</label>
+        </div>
+        <div id="ob-stt-dl-row" class="actions">
+          <button type="button" id="ob-dl-whisper" class="secondary">Tải nhanh Whisper Small Q5_1 (~190 MB)</button>
+          <button type="button" id="ob-dl-vulkan" class="secondary">Tải bản tăng tốc GPU Vulkan (~28 MB)</button>
+        </div>
+      </div>
+      <div class="ob-box">
+        <div class="mcp-card-head">
+          <strong>Giọng đọc tiếng Việt tự nhiên (Không cần cài Python)</strong>
+          <span id="ob-tts-badge" class="mem-badge">Kiểm tra…</span>
+        </div>
+        <p class="hint">Tải 1-click `piper.exe` + giọng Việt `vi_VN-vais1000-medium` (~75 MB) để Jarvis phản hồi tiếng Việt rõ ràng ngay trên máy mới.</p>
+        <div class="actions">
+          <button type="button" id="ob-dl-piper-vi" class="primary">Tải giọng Việt Piper (~75 MB)</button>
+          <button type="button" id="ob-test-tts" class="secondary">Nghe thử tiếng Việt</button>
+        </div>
+      </div>
+      <p id="ob-step2-status" class="status" role="status"></p>
+    </div>
+
+    <div id="ob-step-3" class="ob-body" hidden>
+      <div class="ob-box">
+        <label for="ob-persona">Phong cách trò chuyện của Jarvis</label>
+        <select id="ob-persona"></select>
+        <p id="ob-persona-desc" class="hint"></p>
+        <label for="ob-user-title">Cách Jarvis gọi bạn</label>
+        <input id="ob-user-title" maxlength="40" value="bạn" placeholder="Ví dụ: bạn, Sếp, Anh, Chị, Minh…">
+        <label class="check"><input id="ob-create-presets" type="checkbox" checked>Tạo sẵn 2 Workspace mẫu “Làm việc” &amp; “Giải trí”</label>
+      </div>
+      <p id="ob-step3-status" class="status" role="status"></p>
+    </div>
+
+    <div class="ob-footer">
+      <button type="button" id="ob-back" class="secondary" hidden>Quay lại</button>
+      <div class="ob-footer-right">
+        <button type="button" id="ob-skip" class="secondary">Bỏ qua bước này</button>
+        <button type="button" id="ob-next" class="primary">Tiếp tục</button>
+      </div>
+    </div>
   </dialog>
 </body>
 </html>

@@ -5,9 +5,15 @@ import "./style.css";
 interface VoiceSettings {
   ptt_mode: string; language: string; mic: string; speaker: string;
   voice_vi: string; voice_en: string; speed: number; speak_replies: string;
-  ducking: boolean; wake_word: boolean; headphone_mode: boolean;
-  stt_backend: string; idle_timeout_secs: number;
+  ducking: boolean; wake_word: boolean; wake_engine: string; headphone_mode: boolean;
+  stt_provider: string; stt_local_model: string; stt_cloud_url: string; stt_cloud_model: string;
+  stt_backend: string;
+  tts_provider: string; tts_cloud_url: string; tts_cloud_model: string; tts_cloud_voice: string;
+  idle_timeout_secs: number;
   open_hotkey: string; ptt_hotkey: string; stop_hotkey: string;
+}
+interface PiperStandaloneStatus {
+  has_exe: boolean; has_vi: boolean; has_en: boolean;
 }
 interface AudioDevices {
   mics: string[]; speakers: string[]; vi_voices: string[]; en_voices: string[];
@@ -27,21 +33,57 @@ interface McpServerView {
   env_keys: string[]; header_keys: string[];
   tool_count?: number | null; tools: string[]; last_error?: string | null;
 }
+interface McpRuntimeStatus {
+  npx: boolean; uvx: boolean; node: boolean; python: boolean; docker: boolean; winget: boolean;
+}
+interface McpCatalogField {
+  key: string; label: string; kind: string; placeholder: string;
+  required: boolean; secret: boolean; help_url?: string | null;
+}
+interface McpCatalogItem {
+  id: string; name: string; category: string; description: string;
+  transport: string; runtime: string; command: string; args: string[];
+  url: string; fields: McpCatalogField[]; official: boolean;
+}
+interface McpCatalogResponse {
+  catalog: McpCatalogItem[];
+  runtimes: McpRuntimeStatus;
+}
+interface DiscoveredExternalMcp {
+  source: string; source_path: string; id: string; name: string;
+  transport: string; command: string; args: string[]; url: string;
+  secret_keys: string[];
+}
 interface ToolStepPayload {
   step_id: string; step_index: number; name: string; summary: string;
   status: "running" | "done" | "error"; duration_ms?: number | null;
 }
+interface LocalModelView {
+  id: string; name: string; family: string; size_label: string; vram_hint: string;
+  quality_score: number; speed_score: number; description: string;
+  installed: boolean; active: boolean;
+}
+interface UpdateCheckResult {
+  current_version: string; latest_version: string; has_update: boolean;
+  download_url: string; sha256?: string | null; notes: string;
+  published_at: string; asset_name: string; size_bytes?: number | null;
+}
 interface Settings {
   version: number; base_url: string; model: string; background: boolean;
-  fallback: boolean; local_only: boolean; backend: string;
+  fallback: boolean; local_only: boolean; local_model: string; backend: string;
   tools: string[]; apps: Record<string, string>; voice: VoiceSettings;
   persona_preset: string; user_title: string; persona_note: string; auto_memory: boolean;
   game_recorder: string; input_price_per_m: number; output_price_per_m: number;
+  auto_check_updates: boolean; update_url: string; onboarding_done: boolean;
 }
 interface Snapshot {
-  settings: Settings; has_key: boolean; local_ready: boolean; voice_ready: boolean;
+  settings: Settings; has_key: boolean; has_stt_key: boolean; has_tts_key: boolean; local_ready: boolean;
+  local_models: LocalModelView[];
+  voice_ready: boolean; piper_status: PiperStandaloneStatus; whisper_vulkan_ready: boolean;
+  oww_ready: boolean; stt_models: string[];
   autostart: boolean; hotkey_warning?: string | null; devices: AudioDevices;
   memories: MemoryItem[]; usage: UsageSummary; mcp_servers: McpServerView[];
+  app_version: string;
 }
 type ChatEvent =
   | { type: "text" | "provider" | "tool"; value: string }
@@ -154,6 +196,7 @@ async function bootMainApp() {
     inspect_active_window: "Nhìn cửa sổ đang mở trên màn hình (Multimodal Vision)",
     remember_fact: "Ghi nhớ sở thích / thông tin cá nhân xuyên phiên",
     forget_fact: "Xóa mục ghi nhớ cá nhân theo yêu cầu",
+    manage_workspace: "Đổi Workspace hoặc tạo cuộc trò chuyện mới theo yêu cầu",
     list_dir: "Dev: Duyệt cây thư mục dự án trong Workspace",
     read_file: "Dev: Đọc tệp mã nguồn / tài liệu theo khoảng dòng",
     write_file: "Dev: Tạo mới hoặc ghi đè tệp trong Workspace",
@@ -183,6 +226,13 @@ async function bootMainApp() {
   let voicePhase = "idle";
   let editingMcpId: string | null = null;
   let wsMcpSelected = new Set<string>();
+  let mcpCatalog: McpCatalogItem[] = [];
+  let mcpRuntimes: McpRuntimeStatus | null = null;
+  let selectedCatalogItem: McpCatalogItem | null = null;
+  let registryResults: McpCatalogItem[] | null = null;
+  let activeChatSuggestion: McpCatalogItem | null = null;
+  const dismissedMcpSuggestions = new Set<string>();
+  let pendingUpdate: UpdateCheckResult | null = null;
 
   function friendlyToolStepName(name: string): string {
     if (name.startsWith("mcp__")) {
@@ -216,6 +266,7 @@ async function bootMainApp() {
       manage_notes: "Ghi chú / Todo",
       remember_fact: "Lưu bộ nhớ cá nhân",
       forget_fact: "Xóa mục bộ nhớ",
+      manage_workspace: "Chuyển Workspace / Cuộc trò chuyện",
     };
     return shortLabels[name] ?? name;
   }
@@ -236,8 +287,8 @@ async function bootMainApp() {
       details = document.createElement("details");
       details.className = "tool-timeline";
       if (isLive) details.open = true;
-      const bodyP = article.querySelector("p");
-      if (bodyP) article.insertBefore(details, bodyP);
+      const bodyNode = article.querySelector(".msg-body, p");
+      if (bodyNode) article.insertBefore(details, bodyNode);
       else article.append(details);
     }
     const running = steps.find((s) => s.status === "running");
@@ -430,6 +481,7 @@ async function bootMainApp() {
             secretHint.hidden = true;
           }
           el("save-mcp").textContent = `Cập nhật “${srv.name}”`;
+          el<HTMLDetailsElement>("mcp-manual-details").open = true;
           syncMcpTransportFields();
           input("mcp-name").focus();
         };
@@ -479,6 +531,341 @@ async function bootMainApp() {
       label.append(box, `${srv.name} [${srv.transport}]${toolTag}`);
       return label;
     }));
+    renderMcpCatalog();
+  }
+
+  function isRuntimeAvailable(runtime: string): boolean {
+    if (!mcpRuntimes) return true;
+    switch (runtime) {
+      case "npx": return mcpRuntimes.npx;
+      case "uvx": return mcpRuntimes.uvx;
+      case "node": return mcpRuntimes.node;
+      case "python": return mcpRuntimes.python;
+      case "docker": return mcpRuntimes.docker;
+      default: return true;
+    }
+  }
+
+  function renderMcpRuntimeBadges() {
+    const box = el("mcp-runtime-badges");
+    if (!mcpRuntimes) {
+      box.replaceChildren();
+      return;
+    }
+    const items: { key: "npx" | "uvx" | "docker"; label: string; ok: boolean; installRuntime?: string; installLabel?: string }[] = [
+      { key: "npx", label: "Node / npx", ok: mcpRuntimes.npx, installRuntime: "npx", installLabel: "Cài Node.js" },
+      { key: "uvx", label: "uv / uvx", ok: mcpRuntimes.uvx, installRuntime: "uvx", installLabel: "Cài uv" },
+      { key: "docker", label: "Docker", ok: mcpRuntimes.docker },
+    ];
+    box.replaceChildren(...items.map((rt) => {
+      const pill = document.createElement("span");
+      pill.className = `mcp-runtime-pill ${rt.ok ? "ok" : "missing"}`;
+      pill.textContent = `${rt.ok ? "✓" : "!"} ${rt.label}`;
+      if (!rt.ok && rt.installRuntime && mcpRuntimes?.winget) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "secondary";
+        btn.textContent = rt.installLabel ?? "Cài đặt";
+        btn.disabled = settingsBusy;
+        btn.onclick = () => {
+          if (!window.confirm(`Cài đặt ${rt.label} tự động qua winget?`)) return;
+          void action(async () => {
+            const res = await invoke<{ message: string; runtimes: McpRuntimeStatus }>("install_mcp_runtime", {
+              runtime: rt.installRuntime,
+            });
+            mcpRuntimes = res.runtimes;
+            renderMcpRuntimeBadges();
+            renderMcpCatalog();
+            return res.message;
+          }, "mcp-status");
+        };
+        pill.append(btn);
+      }
+      return pill;
+    }));
+  }
+
+  function closeCatalogInstallPanel() {
+    selectedCatalogItem = null;
+    el("mcp-install-panel").hidden = true;
+    el("mcp-install-fields").replaceChildren();
+  }
+
+  function openCatalogInstallPanel(item: McpCatalogItem) {
+    selectedCatalogItem = item;
+    el("mcp-install-title").textContent = `${item.name} (${item.id})`;
+    el("mcp-install-desc").textContent = item.description;
+
+    const note = el("mcp-install-runtime-note");
+    if (!isRuntimeAvailable(item.runtime)) {
+      note.hidden = false;
+      note.textContent = `Lưu ý: Máy chưa có '${item.runtime}'. Bạn có thể bấm nút cài tự động ở thanh trạng thái phía trên trước khi kiểm tra kết nối.`;
+    } else {
+      note.hidden = true;
+      note.textContent = "";
+    }
+
+    const fieldsBox = el("mcp-install-fields");
+    if (!item.fields.length) {
+      const quickHint = document.createElement("p");
+      quickHint.className = "hint";
+      quickHint.textContent = `Không cần nhập khóa bí mật. Sẽ chạy qua ${item.command} ${item.args.join(" ")}.`;
+      fieldsBox.replaceChildren(quickHint);
+    } else {
+      fieldsBox.replaceChildren(...item.fields.map((field) => {
+        const wrap = document.createElement("div");
+        const label = document.createElement("label");
+        const inputId = `mcp-cat-field-${field.key}`;
+        label.htmlFor = inputId;
+        label.textContent = field.label + (field.required ? " *" : "");
+        if (field.help_url) {
+          const link = document.createElement("a");
+          link.href = field.help_url;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.className = "mcp-field-help";
+          link.textContent = "Lấy token ↗";
+          label.append(link);
+        }
+
+        const row = document.createElement("div");
+        row.className = "mcp-field-row";
+        const inp = document.createElement("input");
+        inp.id = inputId;
+        inp.type = field.secret ? "password" : "text";
+        inp.placeholder = field.placeholder;
+        inp.dataset.fieldKey = field.key;
+        row.append(inp);
+
+        if (field.kind === "folder") {
+          const pickBtn = document.createElement("button");
+          pickBtn.type = "button";
+          pickBtn.className = "secondary";
+          pickBtn.textContent = "Chọn thư mục";
+          pickBtn.disabled = settingsBusy;
+          pickBtn.onclick = () => void (async () => {
+            try {
+              const folder = await invoke<string | null>("pick_folder");
+              if (folder) inp.value = folder;
+            } catch (error) {
+              el("mcp-status").textContent = String(error);
+            }
+          })();
+          row.append(pickBtn);
+        }
+
+        wrap.append(label, row);
+        return wrap;
+      }));
+    }
+
+    const panel = el("mcp-install-panel");
+    panel.hidden = false;
+    panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    const firstInput = fieldsBox.querySelector<HTMLInputElement>("input");
+    if (firstInput) firstInput.focus();
+  }
+
+  function renderMcpCatalog() {
+    const grid = el("mcp-catalog-grid");
+    const resetBtn = el("reset-mcp-catalog");
+    resetBtn.hidden = registryResults === null;
+
+    const sourceList = registryResults ?? mcpCatalog;
+    if (!sourceList.length) {
+      if (registryResults !== null) {
+        const empty = document.createElement("p");
+        empty.className = "hint";
+        empty.textContent = "Không tìm thấy MCP tương thích (npm / pypi / HTTP) trên Official Registry.";
+        grid.replaceChildren(empty);
+      } else {
+        grid.replaceChildren();
+      }
+      return;
+    }
+    const query = input("mcp-catalog-search").value.trim().toLowerCase();
+    const installedIds = new Set((snapshot?.mcp_servers ?? []).map((s) => s.id));
+    const filtered = registryResults !== null
+      ? sourceList
+      : sourceList.filter((item) => {
+        if (!query) return true;
+        return (
+          item.name.toLowerCase().includes(query)
+          || item.id.toLowerCase().includes(query)
+          || item.category.toLowerCase().includes(query)
+          || item.description.toLowerCase().includes(query)
+        );
+      });
+
+    if (!filtered.length) {
+      const empty = document.createElement("p");
+      empty.className = "hint";
+      empty.textContent = "Không tìm thấy MCP gợi ý phù hợp. Bạn có thể bấm “Tìm trên Registry” để tìm thêm.";
+      grid.replaceChildren(empty);
+      return;
+    }
+
+    grid.replaceChildren(...filtered.map((item) => {
+      const card = document.createElement("article");
+      card.className = "mcp-card";
+
+      const head = document.createElement("div");
+      head.className = "mcp-card-head";
+      const title = document.createElement("strong");
+      title.textContent = item.name;
+      const badge = document.createElement("span");
+      badge.className = "mem-badge";
+      const isInstalled = installedIds.has(item.id);
+      badge.textContent = isInstalled ? "Đã cài" : item.category;
+      head.append(title, badge);
+
+      const desc = document.createElement("p");
+      desc.className = "mcp-card-desc";
+      desc.textContent = item.description;
+
+      const foot = document.createElement("div");
+      foot.className = "mcp-card-foot";
+      const tags = document.createElement("span");
+      tags.className = "mcp-card-tags";
+      const rtReady = isRuntimeAvailable(item.runtime);
+      tags.textContent = `${item.runtime}${rtReady ? " · sẵn sàng" : " · thiếu runtime"}${item.fields.length ? " · cần cấu hình" : ""}`;
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = isInstalled ? "secondary" : "primary";
+      btn.textContent = isInstalled ? "Cấu hình lại" : "Cài nhanh";
+      btn.disabled = settingsBusy;
+      btn.onclick = () => openCatalogInstallPanel(item);
+
+      foot.append(tags, btn);
+      card.append(head, desc, foot);
+      return card;
+    }));
+  }
+
+  function renderExternalDiscovered(items: DiscoveredExternalMcp[]) {
+    const box = el("mcp-external-box");
+    const list = el("mcp-external-list");
+    box.hidden = false;
+    if (!items.length) {
+      const li = document.createElement("li");
+      const hint = document.createElement("span");
+      hint.className = "hint";
+      hint.textContent = "Không tìm thấy cấu hình MCP nào trong Claude Desktop, Cursor, VS Code, Windsurf hay Antigravity trên máy.";
+      li.append(hint);
+      list.replaceChildren(li);
+      return;
+    }
+
+    const installedIds = new Set((snapshot?.mcp_servers ?? []).map((s) => s.id));
+    list.replaceChildren(...items.map((item) => {
+      const li = document.createElement("li");
+      const info = document.createElement("div");
+      info.className = "mcp-item-info";
+
+      const badge = document.createElement("span");
+      badge.className = "mem-badge";
+      badge.textContent = item.source;
+
+      const title = document.createElement("strong");
+      title.textContent = `${item.name} (${item.id})`;
+
+      const meta = document.createElement("span");
+      meta.className = "mcp-meta";
+      meta.textContent = item.transport === "http"
+        ? item.url
+        : `${item.command} ${item.args.join(" ")}`.trim();
+
+      info.append(badge, title, meta);
+      if (item.secret_keys.length) {
+        const sec = document.createElement("span");
+        sec.className = "mcp-meta";
+        sec.textContent = `Khóa bí mật sẽ mã hóa DPAPI: ${item.secret_keys.join(", ")}`;
+        info.append(sec);
+      }
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = installedIds.has(item.id) ? "secondary" : "primary";
+      btn.textContent = installedIds.has(item.id) ? "Cập nhật từ nguồn" : "Nhập 1-click";
+      btn.disabled = settingsBusy;
+      btn.onclick = () => void action(async () => {
+        const res = await invoke<{
+          imported: number;
+          ids: string[];
+          workspace_mcp_servers?: string[] | null;
+          snapshot: Snapshot;
+        }>("import_external_mcp", {
+          sourcePath: item.source_path,
+          ids: [item.id],
+          enableInWorkspace: workspace ? workspace.active : null,
+        });
+        if (res.workspace_mcp_servers && workspace) {
+          workspace.config.mcp_servers = res.workspace_mcp_servers;
+          wsMcpSelected = new Set(res.workspace_mcp_servers);
+        }
+        showState(res.snapshot, false);
+        renderExternalDiscovered(items);
+        return `Đã nhập MCP “${item.name}” từ ${item.source} (mã hóa DPAPI) và bật cho Workspace hiện tại.`;
+      }, "mcp-status");
+
+      li.append(info, btn);
+      return li;
+    }));
+  }
+
+  function matchMcpSuggestionForPrompt(text: string): McpCatalogItem | null {
+    if (!mcpCatalog.length) return null;
+    const lower = text.toLowerCase();
+    const rules: { id: string; pattern: RegExp }[] = [
+      { id: "github", pattern: /\b(github|pull request|repo|repository|commit|branch|issue)\b|\bpr\b/i },
+      { id: "sqlite", pattern: /\b(sqlite|\.db\b|\.sqlite\b|sql query|truy vấn sql|cơ sở dữ liệu)\b/i },
+      { id: "playwright", pattern: /\b(playwright|mở trình duyệt|tự động web|scrape|crawl|điền form web)\b/i },
+      { id: "brave-search", pattern: /\b(brave search|tìm kiếm web|tra cứu tin tức|search web)\b/i },
+      { id: "fetch", pattern: /\b(fetch url|đọc trang web|tóm tắt link|tải trang web|https?:\/\/)\b/i },
+      { id: "context7", pattern: /\b(context7|tài liệu thư viện|docs thư viện|api docs)\b/i },
+    ];
+    for (const rule of rules) {
+      if (!rule.pattern.test(lower)) continue;
+      if (wsMcpSelected.has(rule.id) || dismissedMcpSuggestions.has(rule.id)) continue;
+      const item = mcpCatalog.find((m) => m.id === rule.id);
+      if (item) return item;
+    }
+    return null;
+  }
+
+  function updateChatMcpSuggestion(text: string) {
+    const banner = el("mcp-chat-suggest");
+    const matched = matchMcpSuggestionForPrompt(text);
+    if (!matched) {
+      activeChatSuggestion = null;
+      banner.hidden = true;
+      return;
+    }
+    activeChatSuggestion = matched;
+    const installed = (snapshot?.mcp_servers ?? []).some((s) => s.id === matched.id);
+    const label = el("mcp-chat-suggest-text");
+    const actionBtn = el<HTMLButtonElement>("mcp-chat-suggest-action");
+    if (installed) {
+      label.textContent = `MCP “${matched.name}” đã cài nhưng đang tắt ở Workspace này.`;
+      actionBtn.textContent = "Bật ngay";
+    } else {
+      label.textContent = `Gợi ý MCP: Cài nhanh “${matched.name}” để Jarvis hỗ trợ tác vụ này trực tiếp.`;
+      actionBtn.textContent = "Cài nhanh";
+    }
+    banner.hidden = false;
+  }
+
+  async function loadMcpCatalog() {
+    try {
+      const res = await invoke<McpCatalogResponse>("get_mcp_catalog");
+      mcpCatalog = res.catalog;
+      mcpRuntimes = res.runtimes;
+      renderMcpRuntimeBadges();
+      renderMcpCatalog();
+    } catch (error) {
+      el("mcp-status").textContent = String(error);
+    }
   }
 
   const themeOptions = el("themes").querySelectorAll<HTMLInputElement>('input[name="theme"]');
@@ -521,7 +908,22 @@ async function bootMainApp() {
   }
 
   function renderApps() {
-    el("apps").replaceChildren(...Object.entries(apps).map(([name, path]) => {
+    const q = (document.getElementById("app-search") as HTMLInputElement | null)?.value.trim().toLowerCase() ?? "";
+    const entries = Object.entries(apps).filter(([name, path]) =>
+      !q || name.toLowerCase().includes(q) || path.toLowerCase().includes(q)
+    );
+    if (!entries.length) {
+      const empty = document.createElement("li");
+      const hint = document.createElement("span");
+      hint.className = "hint";
+      hint.textContent = q
+        ? `Không tìm thấy ứng dụng nào khớp “${q}”.`
+        : "Chưa có ứng dụng nào. Bấm “Chọn tệp .exe” hoặc “Quét thư mục ứng dụng”.";
+      empty.append(hint);
+      el("apps").replaceChildren(empty);
+      return;
+    }
+    el("apps").replaceChildren(...entries.map(([name, path]) => {
       const item = document.createElement("li");
       const detail = document.createElement("span");
       detail.textContent = name;
@@ -536,6 +938,68 @@ async function bootMainApp() {
       item.append(detail, remove);
       return item;
     }));
+  }
+
+  let activeSettingsTab = "general";
+  function setSettingsTab(tabName: string) {
+    activeSettingsTab = tabName;
+    document.querySelectorAll<HTMLButtonElement>("#settings-tabs .tab-btn").forEach((btn) => {
+      btn.setAttribute("aria-selected", String(btn.dataset.settingsTab === tabName));
+    });
+    document.querySelectorAll<HTMLElement>("#settings fieldset[data-tab]").forEach((fs) => {
+      fs.hidden = fs.dataset.tab !== tabName;
+    });
+    const mainEl = document.querySelector("main");
+    if (mainEl) mainEl.scrollTop = 0;
+  }
+
+  function openSettingsAt(tabName: string) {
+    setSettingsTab(tabName);
+    tab(true);
+  }
+
+  function renderStatusBadges() {
+    const box = document.getElementById("status-badges");
+    if (!box || !snapshot) return;
+    const v = snapshot.settings.voice;
+    const sttLabel = v.stt_provider === "cloud" && !snapshot.settings.local_only
+      ? "STT: Cloud"
+      : snapshot.whisper_vulkan_ready && v.stt_backend !== "cpu"
+        ? "STT: Vulkan GPU"
+        : "STT: Local";
+    const ttsReady = snapshot.piper_status?.has_vi || snapshot.voice_ready || v.tts_provider === "cloud";
+    const ttsTag = v.tts_provider === "cloud"
+      ? "Cloud"
+      : snapshot.piper_status?.has_vi
+        ? "Piper"
+        : snapshot.voice_ready
+          ? "Local"
+          : "SAPI";
+    const ttsLabel = `TTS: ${ttsTag}`;
+    const wakeActive = v.wake_word;
+    const wakeEngineTag = v.wake_engine === "whisper"
+      ? "Whisper"
+      : (snapshot.oww_ready ? "OWW" : "Whisper");
+    const wakeLabel = wakeActive ? `Wake: ${wakeEngineTag}` : "Wake: Tắt";
+    const mcpCount = wsMcpSelected.size;
+    const mcpLabel = `MCP: ${mcpCount}`;
+
+    const mkPill = (text: string, active: boolean, targetTab: string, title: string) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = active ? "status-pill active" : "status-pill";
+      btn.textContent = text;
+      btn.title = title;
+      btn.onclick = () => openSettingsAt(targetTab);
+      return btn;
+    };
+
+    box.replaceChildren(
+      mkPill(sttLabel, v.stt_provider === "cloud" || snapshot.whisper_vulkan_ready, "voice", "Mở cài đặt nguồn nhận dạng giọng nói (STT)"),
+      mkPill(ttsLabel, ttsReady, "voice", "Mở cài đặt giọng đọc phản hồi tiếng Việt (TTS)"),
+      mkPill(wakeLabel, wakeActive, "voice", "Mở cài đặt từ đánh thức rảnh tay"),
+      mkPill(mcpLabel, mcpCount > 0, mcpCount > 0 ? "workspace" : "mcp", "Mở cài đặt MCP Servers"),
+    );
   }
 
   function syncPersonaControls() {
@@ -665,6 +1129,8 @@ async function bootMainApp() {
       select("game-recorder").value = settings.game_recorder || "gamebar";
       input("input-price").value = String(settings.input_price_per_m ?? 0);
       input("output-price").value = String(settings.output_price_per_m ?? 0);
+      input("auto-check-updates").checked = settings.auto_check_updates ?? true;
+      input("update-url").value = settings.update_url || "";
       input("background").checked = settings.background;
       input("fallback").checked = settings.fallback;
       input("local-only").checked = settings.local_only;
@@ -681,6 +1147,37 @@ async function bootMainApp() {
       el("stt-backend").querySelectorAll<HTMLInputElement>("input").forEach((option) => {
         option.checked = option.value === v.stt_backend;
       });
+      el("stt-provider").querySelectorAll<HTMLInputElement>("input").forEach((option) => {
+        option.checked = option.value === (v.stt_provider || "local");
+      });
+      fillSelect(
+        select("stt-local-model"),
+        [
+          { value: "", label: "Tự động (ưu tiên model chuẩn nhất)" },
+          ...(data.stt_models || []).map((m) => ({ value: m, label: m })),
+        ],
+        v.stt_local_model || "",
+      );
+      input("stt-cloud-url").value = v.stt_cloud_url || "";
+      input("stt-cloud-model").value = v.stt_cloud_model || "whisper-1";
+      input("stt-cloud-key").value = "";
+      input("stt-cloud-key").placeholder = data.has_stt_key
+        ? "Đã lưu API key riêng (để trống để giữ nguyên)"
+        : "Để trống = dùng chung API key chính";
+      select("tts-provider").value = v.tts_provider || "auto";
+      el("tts-cloud-box").hidden = (v.tts_provider || "auto") !== "cloud";
+      input("tts-cloud-url").value = v.tts_cloud_url || "";
+      input("tts-cloud-model").value = v.tts_cloud_model || "tts-1";
+      input("tts-cloud-voice").value = v.tts_cloud_voice || "alloy";
+      input("tts-cloud-key").value = "";
+      input("tts-cloud-key").placeholder = data.has_tts_key
+        ? "Đã lưu API key riêng (để trống để giữ nguyên)"
+        : "Để trống = dùng chung API key chính";
+      select("wake-engine").value = v.wake_engine || "auto";
+      el("oww-hint").textContent = data.oww_ready
+        ? "openWakeWord ONNX đã sẵn sàng (<80ms, CPU <1%)."
+        : "Chưa có file ONNX openWakeWord trong .local/wakeword (sẽ dùng Whisper).";
+      el("stt-cloud-box").hidden = (v.stt_provider || "local") !== "cloud";
       fillSelect(
         select("mic-device"),
         [{ value: "", label: "Mặc định của Windows" }, ...data.devices.mics.map((m) => ({ value: m, label: m }))],
@@ -712,23 +1209,44 @@ async function bootMainApp() {
       input("hk-ptt").value = v.ptt_hotkey;
       input("hk-stop").value = v.stop_hotkey;
     }
+    const pttHint = v.ptt_hotkey ? ` (${v.ptt_hotkey})` : "";
+    el("mic-btn").title = `Nhấn để nói${pttHint}`;
+    renderStatusBadges();
     syncPersonaControls();
     renderMemories();
     renderMcpServers();
+    renderLocalModels();
     renderUsage(data.usage);
+    el("app-version-label").textContent = `v${data.app_version || "0.1.0"}`;
     el("key-status").textContent = data.has_key
       ? `Khóa API đã được lưu bằng Windows DPAPI (${settings.base_url || "chưa có URL"}).`
       : "Chưa lưu API key.";
-    el("local-status").textContent = data.local_ready ? "Gói Qwen đã cài." : "Gói tùy chọn · khoảng 2,8 GB";
-    el("voice-pack-status").textContent = data.voice_ready
-      ? `Gói giọng nói đã sẵn sàng · Phím nói: ${v.ptt_hotkey || "Tắt"}`
-      : "Chưa cài Gói giọng nói · Bấm Tự nhận gói cục bộ hoặc Chọn thư mục gói.";
+    const activeLocal = data.local_models.find((m) => m.active) ?? data.local_models[0];
+    const installedCount = data.local_models.filter((m) => m.installed).length;
+    el("local-status").textContent = data.local_ready && activeLocal
+      ? `Đang dùng: ${activeLocal.name} (${installedCount}/${data.local_models.length} model đã cài).`
+      : activeLocal
+        ? `Chưa cài ${activeLocal.name} (${activeLocal.size_label}). Hãy bấm Tải về hoặc Nhập GGUF ở thẻ bên dưới.`
+        : "Chưa cài model cục bộ nào.";
+    const sttStatusText = data.voice_ready
+      ? `STT sẵn sàng (${data.whisper_vulkan_ready ? "GPU Vulkan" : "CPU"})`
+      : v.stt_provider === "cloud"
+        ? "STT dùng Cloud"
+        : "Chưa cài STT cục bộ";
+    const ttsStatusText = data.piper_status?.has_vi
+      ? "Giọng Việt Piper sẵn sàng"
+      : data.voice_ready
+        ? "Gói giọng nói cục bộ sẵn sàng"
+        : v.tts_provider === "cloud"
+          ? "Cloud TTS"
+          : "Chưa tải giọng Việt Piper (đang dùng SAPI dự phòng)";
+    el("voice-pack-status").textContent = `${sttStatusText} · ${ttsStatusText} · Phím nói: ${v.ptt_hotkey || "Tắt"}`;
     const hkWarn = el("hotkey-warning");
     hkWarn.hidden = !data.hotkey_warning;
     hkWarn.textContent = data.hotkey_warning ?? "";
     const activeModel = workspace?.config.model?.trim() || "";
     const baseMode = settings.local_only
-      ? "Qwen cục bộ"
+      ? `${activeLocal?.name ?? "Model cục bộ"} (Offline)`
       : data.has_key && settings.base_url
         ? (activeModel || "Thiếu Model ID (vào Cài đặt)")
         : "Chưa kết nối";
@@ -884,15 +1402,37 @@ async function bootMainApp() {
     busy();
   }
 
+  let contextSessionId: number | null = null;
+  const sessionCtxMenu = el("session-context-menu");
+
+  function hideSessionContextMenu() {
+    sessionCtxMenu.hidden = true;
+    contextSessionId = null;
+  }
+
+  function showSessionContextMenu(id: number, x: number, y: number) {
+    contextSessionId = id;
+    sessionCtxMenu.hidden = false;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const rect = sessionCtxMenu.getBoundingClientRect();
+    const left = Math.min(x, Math.max(8, vw - rect.width - 8));
+    const top = Math.min(y, Math.max(8, vh - rect.height - 8));
+    sessionCtxMenu.style.left = `${left}px`;
+    sessionCtxMenu.style.top = `${top}px`;
+  }
+
   function showSession(data: SessionView) {
     const switched = view && view.active !== data.active;
     if (switched) { prompt.value = ""; setAttachment(); }
     view = data;
+    hideSessionContextMenu();
     el("chat-title").textContent = data.sessions.find(({ id }) => id === data.active)!.title.normalize("NFC");
     el("session-list").replaceChildren(...data.sessions.map(({ id, title }) => {
       const item = document.createElement("li");
       const button = document.createElement("button");
       button.type = "button";
+      button.className = "session-open";
       button.textContent = title.normalize("NFC");
       button.title = button.textContent;
       if (id === data.active) button.setAttribute("aria-current", "true");
@@ -900,7 +1440,28 @@ async function bootMainApp() {
         if (id === view.active) tab(false);
         else editSession({ type: "open", id });
       };
-      item.append(button);
+      const rowActions = document.createElement("span");
+      rowActions.className = "session-row-actions";
+      const renameBtn = document.createElement("button");
+      renameBtn.type = "button";
+      renameBtn.title = "Đổi tên";
+      renameBtn.setAttribute("aria-label", `Đổi tên ${button.textContent}`);
+      renameBtn.innerHTML = '<span class="icon" aria-hidden="true">&#xE70F;</span>';
+      renameBtn.onclick = (e) => { e.stopPropagation(); confirmSessionEdit(true, id); };
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "danger";
+      delBtn.title = "Xóa cuộc trò chuyện";
+      delBtn.setAttribute("aria-label", `Xóa ${button.textContent}`);
+      delBtn.innerHTML = '<span class="icon" aria-hidden="true">&#xE74D;</span>';
+      delBtn.onclick = (e) => { e.stopPropagation(); confirmSessionEdit(false, id); };
+      rowActions.append(renameBtn, delBtn);
+      item.oncontextmenu = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        showSessionContextMenu(id, e.clientX, e.clientY);
+      };
+      item.append(button, rowActions);
       return item;
     }));
     const pending = turn?.workspace === workspace.active && turn.session === data.active ? turn : undefined;
@@ -974,8 +1535,17 @@ async function bootMainApp() {
       speak_replies: select("speak-replies").value,
       ducking: input("voice-ducking").checked,
       wake_word: input("voice-wake").checked,
+      wake_engine: select("wake-engine").value || "auto",
       headphone_mode: input("voice-headphone").checked,
+      stt_provider: el("stt-provider").querySelector<HTMLInputElement>("input:checked")!.value,
+      stt_local_model: select("stt-local-model").value,
+      stt_cloud_url: input("stt-cloud-url").value.trim(),
+      stt_cloud_model: input("stt-cloud-model").value.trim() || "whisper-1",
       stt_backend: el("stt-backend").querySelector<HTMLInputElement>("input:checked")!.value,
+      tts_provider: select("tts-provider").value || "auto",
+      tts_cloud_url: input("tts-cloud-url").value.trim(),
+      tts_cloud_model: input("tts-cloud-model").value.trim() || "tts-1",
+      tts_cloud_voice: input("tts-cloud-voice").value.trim() || "alloy",
       idle_timeout_secs: Number(select("voice-idle").value),
       open_hotkey: input("hk-open").value.trim(),
       ptt_hotkey: input("hk-ptt").value.trim(),
@@ -996,9 +1566,19 @@ async function bootMainApp() {
       game_recorder: select("game-recorder").value,
       input_price_per_m: Number(input("input-price").value) || 0,
       output_price_per_m: Number(input("output-price").value) || 0,
+      auto_check_updates: input("auto-check-updates").checked,
+      update_url: input("update-url").value.trim(),
     };
     const auto = input("autostart").checked;
-    const saved = await invoke<Snapshot>("save_settings", { settings, apiKey: deleteKey ? "" : input("api-key").value, deleteKey });
+    const saved = await invoke<Snapshot>("save_settings", {
+      settings,
+      apiKey: deleteKey ? "" : input("api-key").value,
+      deleteKey,
+      sttApiKey: deleteKey ? "" : input("stt-cloud-key").value,
+      deleteSttKey: false,
+      ttsApiKey: deleteKey ? "" : input("tts-cloud-key").value,
+      deleteTtsKey: false,
+    });
     if (!deleteKey) {
       let modelVal = input("model").value.trim();
       if (!modelVal && saved.has_key && saved.settings.base_url && !saved.settings.local_only) {
@@ -1076,6 +1656,211 @@ async function bootMainApp() {
     if (chosen) input("model").value = chosen;
   };
 
+  function copyTextFeedback(btn: HTMLButtonElement, text: string, defaultLabel: string) {
+    void navigator.clipboard.writeText(text).then(() => {
+      btn.textContent = "Đã chép";
+      setTimeout(() => { btn.textContent = defaultLabel; }, 1400);
+    }).catch(() => {});
+  }
+
+  function renderInlineMarkdown(text: string): DocumentFragment {
+    const frag = document.createDocumentFragment();
+    const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))/g;
+    let last = 0;
+    let match: RegExpExecArray | null;
+    while ((match = tokenRe.exec(text)) !== null) {
+      if (match.index > last) frag.append(text.slice(last, match.index));
+      const full = match[0];
+      if (full.startsWith("`")) {
+        const code = document.createElement("code");
+        code.className = "md-inline";
+        code.textContent = full.slice(1, -1);
+        frag.append(code);
+      } else if (full.startsWith("**")) {
+        const b = document.createElement("b");
+        b.textContent = full.slice(2, -2);
+        frag.append(b);
+      } else if (full.startsWith("*")) {
+        const em = document.createElement("em");
+        em.textContent = full.slice(1, -1);
+        frag.append(em);
+      } else if (full.startsWith("[")) {
+        const a = document.createElement("a");
+        a.textContent = match[2];
+        a.href = match[3];
+        a.target = "_blank";
+        a.rel = "noreferrer noopener";
+        frag.append(a);
+      }
+      last = match.index + full.length;
+    }
+    if (last < text.length) frag.append(text.slice(last));
+    return frag;
+  }
+
+  function renderMarkdown(raw: string): DocumentFragment {
+    const frag = document.createDocumentFragment();
+    const normalized = raw.normalize("NFC").replace(/\r\n/g, "\n");
+    if (!normalized) return frag;
+
+    const lines = normalized.split("\n");
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+
+      // Fenced code block
+      const fenceMatch = line.match(/^```([\w.+-]*)\s*$/);
+      if (fenceMatch) {
+        const lang = fenceMatch[1] || "code";
+        const codeLines: string[] = [];
+        i += 1;
+        while (i < lines.length && !lines[i].startsWith("```")) {
+          codeLines.push(lines[i]);
+          i += 1;
+        }
+        if (i < lines.length) i += 1;
+        const codeText = codeLines.join("\n");
+        const wrap = document.createElement("div");
+        wrap.className = "md-code-wrap";
+        const head = document.createElement("div");
+        head.className = "md-code-head";
+        const langSpan = document.createElement("span");
+        langSpan.textContent = lang;
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "md-code-copy";
+        copyBtn.textContent = "Copy";
+        copyBtn.onclick = () => copyTextFeedback(copyBtn, codeText, "Copy");
+        head.append(langSpan, copyBtn);
+        const pre = document.createElement("pre");
+        const code = document.createElement("code");
+        code.textContent = codeText;
+        pre.append(code);
+        wrap.append(head, pre);
+        frag.append(wrap);
+        continue;
+      }
+
+      // Blank line
+      if (!line.trim()) {
+        i += 1;
+        continue;
+      }
+
+      // Headings
+      const hMatch = line.match(/^(#{1,3})\s+(.+)$/);
+      if (hMatch) {
+        const tag = hMatch[1].length === 1 ? "h1" : hMatch[1].length === 2 ? "h2" : "h3";
+        const h = document.createElement(tag);
+        h.append(renderInlineMarkdown(hMatch[2].trim()));
+        frag.append(h);
+        i += 1;
+        continue;
+      }
+
+      // Markdown table
+      if (
+        line.trim().startsWith("|") &&
+        i + 1 < lines.length &&
+        /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])
+      ) {
+        const parseRow = (r: string) =>
+          r.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+        const headers = parseRow(line);
+        i += 2;
+        const rows: string[][] = [];
+        while (i < lines.length && lines[i].trim().startsWith("|")) {
+          rows.push(parseRow(lines[i]));
+          i += 1;
+        }
+        const wrap = document.createElement("div");
+        wrap.className = "md-table-wrap";
+        const table = document.createElement("table");
+        table.className = "md-table";
+        const thead = document.createElement("thead");
+        const hr = document.createElement("tr");
+        for (const h of headers) {
+          const th = document.createElement("th");
+          th.append(renderInlineMarkdown(h));
+          hr.append(th);
+        }
+        thead.append(hr);
+        const tbody = document.createElement("tbody");
+        for (const row of rows) {
+          const tr = document.createElement("tr");
+          for (let c = 0; c < headers.length; c += 1) {
+            const td = document.createElement("td");
+            td.append(renderInlineMarkdown(row[c] ?? ""));
+            tr.append(td);
+          }
+          tbody.append(tr);
+        }
+        table.append(thead, tbody);
+        wrap.append(table);
+        frag.append(wrap);
+        continue;
+      }
+
+      // Blockquote
+      if (line.trimStart().startsWith("> ")) {
+        const quoteLines: string[] = [];
+        while (i < lines.length && lines[i].trimStart().startsWith("> ")) {
+          quoteLines.push(lines[i].trimStart().slice(2));
+          i += 1;
+        }
+        const bq = document.createElement("blockquote");
+        bq.append(renderInlineMarkdown(quoteLines.join("\n")));
+        frag.append(bq);
+        continue;
+      }
+
+      // Unordered list
+      if (/^\s*[-*•]\s+/.test(line)) {
+        const ul = document.createElement("ul");
+        while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
+          const li = document.createElement("li");
+          li.append(renderInlineMarkdown(lines[i].replace(/^\s*[-*•]\s+/, "")));
+          ul.append(li);
+          i += 1;
+        }
+        frag.append(ul);
+        continue;
+      }
+
+      // Ordered list
+      if (/^\s*\d+\.\s+/.test(line)) {
+        const ol = document.createElement("ol");
+        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+          const li = document.createElement("li");
+          li.append(renderInlineMarkdown(lines[i].replace(/^\s*\d+\.\s+/, "")));
+          ol.append(li);
+          i += 1;
+        }
+        frag.append(ol);
+        continue;
+      }
+
+      // Normal paragraph
+      const paraLines: string[] = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() &&
+        !lines[i].startsWith("```") &&
+        !/^#{1,3}\s+/.test(lines[i]) &&
+        !/^\s*[-*•]\s+/.test(lines[i]) &&
+        !/^\s*\d+\.\s+/.test(lines[i]) &&
+        !lines[i].trimStart().startsWith("> ")
+      ) {
+        paraLines.push(lines[i]);
+        i += 1;
+      }
+      const p = document.createElement("p");
+      p.append(renderInlineMarkdown(paraLines.join("\n")));
+      frag.append(p);
+    }
+    return frag;
+  }
+
   function message(
     label: string,
     content: string,
@@ -1086,11 +1871,30 @@ async function bootMainApp() {
     welcome.remove();
     const block = document.createElement("article");
     block.className = assistant ? "assistant" : "user";
+    const head = document.createElement("div");
+    head.className = "msg-head";
     const name = document.createElement("strong");
     name.textContent = label;
-    const body = document.createElement("p");
-    body.textContent = content.normalize("NFC");
-    block.append(name, body);
+    head.append(name);
+    if (assistant && !isLive && content.trim()) {
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "copy-msg-btn";
+      copyBtn.textContent = "Sao chép";
+      copyBtn.onclick = () => copyTextFeedback(copyBtn, content.normalize("NFC"), "Sao chép");
+      head.append(copyBtn);
+    }
+    let body: HTMLElement;
+    if (assistant) {
+      body = document.createElement("div");
+      body.className = "msg-body md-body";
+      body.append(renderMarkdown(content));
+    } else {
+      body = document.createElement("p");
+      body.className = "msg-body";
+      body.textContent = content.normalize("NFC");
+    }
+    block.append(head, body);
     if (assistant && steps?.length) {
       renderTimelineInto(block, steps, isLive);
     }
@@ -1103,8 +1907,9 @@ async function bootMainApp() {
     event.preventDefault();
     const text = prompt.value.trim();
     if (!text || turn || navigation || settingsBusy || !snapshot || !view) return;
+    updateChatMcpSuggestion(text);
     if (!snapshot.settings.local_only && (!snapshot.has_key || !workspace.config.model)) {
-      tab(true);
+      openSettingsAt("general");
       el("settings-status").textContent = !snapshot.has_key
         ? "Nhập Base URL, API key và bấm Lưu tất cả cài đặt."
         : "Nhập hoặc tải Model ID trong mục Kết nối AI Cloud rồi bấm Lưu tất cả cài đặt.";
@@ -1125,6 +1930,7 @@ async function bootMainApp() {
     turn = current;
     busy();
     prompt.value = "";
+    prompt.style.height = "auto";
     showSession(view);
     const events = new Channel<ChatEvent>();
     const status = el("chat-status");
@@ -1135,7 +1941,8 @@ async function bootMainApp() {
       if (evt.type === "text") {
         current.text += evt.value;
         if (showingTurn()) {
-          el("streaming-response").append(evt.value);
+          const streamEl = el("streaming-response");
+          streamEl.replaceChildren(renderMarkdown(current.text));
           messages.scrollTop = messages.scrollHeight;
         }
       } else if (evt.type === "provider") {
@@ -1181,14 +1988,189 @@ async function bootMainApp() {
     }
   }
 
-  async function install(importFile: boolean) {
+  function renderRatingRow(label: string, score: number, kind: "quality" | "speed"): HTMLElement {
+    const row = document.createElement("div");
+    row.className = "rating-row";
+    const nameEl = document.createElement("span");
+    nameEl.textContent = label;
+    const bar = document.createElement("div");
+    bar.className = "rating-bar";
+    const fill = document.createElement("div");
+    fill.className = `rating-fill ${kind}`;
+    fill.style.width = `${Math.max(0, Math.min(100, (score / 5) * 100))}%`;
+    bar.append(fill);
+    const val = document.createElement("span");
+    val.className = "rating-val";
+    val.textContent = `${score.toFixed(1)}/5`;
+    row.append(nameEl, bar, val);
+    return row;
+  }
+
+  function renderLocalModels() {
+    const grid = el("local-models-grid");
+    const models = snapshot?.local_models ?? [];
+    if (!models.length) {
+      grid.replaceChildren();
+      return;
+    }
+    grid.replaceChildren(...models.map((m) => {
+      const card = document.createElement("article");
+      card.className = `local-card${m.active ? " active" : ""}`;
+
+      const head = document.createElement("div");
+      head.className = "local-card-head";
+      const titleWrap = document.createElement("div");
+      const title = document.createElement("strong");
+      title.textContent = m.name;
+      const sub = document.createElement("div");
+      sub.className = "local-card-sub";
+      sub.textContent = `${m.family} · ${m.size_label} · ${m.vram_hint}`;
+      titleWrap.append(title, sub);
+
+      const badge = document.createElement("span");
+      badge.className = "mem-badge";
+      badge.textContent = m.active && m.installed
+        ? "Đang dùng"
+        : m.installed
+          ? "Đã cài"
+          : m.active
+            ? "Đã chọn"
+            : "Chưa cài";
+      head.append(titleWrap, badge);
+
+      const ratings = document.createElement("div");
+      ratings.className = "local-ratings";
+      ratings.append(
+        renderRatingRow("Chất lượng", m.quality_score, "quality"),
+        renderRatingRow("Tốc độ", m.speed_score, "speed"),
+      );
+
+      const desc = document.createElement("p");
+      desc.className = "local-card-desc";
+      desc.textContent = m.description;
+
+      const actions = document.createElement("div");
+      actions.className = "local-card-actions";
+      if (!m.installed) {
+        const dlBtn = document.createElement("button");
+        dlBtn.type = "button";
+        dlBtn.className = "primary";
+        dlBtn.textContent = "Tải về";
+        dlBtn.disabled = settingsBusy;
+        dlBtn.onclick = () => void action(() => install(m.id, m.name, false));
+
+        const impBtn = document.createElement("button");
+        impBtn.type = "button";
+        impBtn.className = "secondary";
+        impBtn.textContent = "Nhập GGUF";
+        impBtn.disabled = settingsBusy;
+        impBtn.onclick = () => void action(() => install(m.id, m.name, true));
+        actions.append(dlBtn, impBtn);
+      } else {
+        if (!m.active) {
+          const useBtn = document.createElement("button");
+          useBtn.type = "button";
+          useBtn.className = "primary";
+          useBtn.textContent = "Chọn dùng";
+          useBtn.disabled = settingsBusy;
+          useBtn.onclick = () => void action(async () => {
+            const updated = await invoke<Snapshot>("select_local_model", { modelId: m.id });
+            showState(updated, false);
+            return `Đã chuyển model cục bộ sang ${m.name}.`;
+          });
+          actions.append(useBtn);
+        } else {
+          const testBtn = document.createElement("button");
+          testBtn.type = "button";
+          testBtn.className = "secondary";
+          testBtn.textContent = "Thử model";
+          testBtn.disabled = settingsBusy;
+          testBtn.onclick = () => void action(() => invoke<string>("test_connection", { workspaceId: workspace.active, useLocal: true }));
+          actions.append(testBtn);
+        }
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "secondary danger";
+        delBtn.textContent = "Xóa";
+        delBtn.disabled = settingsBusy;
+        delBtn.onclick = () => {
+          if (!window.confirm(`Xóa tệp model ${m.name} khỏi máy?`)) return;
+          void action(async () => {
+            await invoke("remove_local", { modelId: m.id });
+            showState(await invoke("get_settings"), false);
+            return `Đã xóa model ${m.name}.`;
+          });
+        };
+        actions.append(delBtn);
+      }
+
+      card.append(head, ratings, desc, actions);
+      return card;
+    }));
+  }
+
+  async function install(modelId: string, modelName: string, importFile: boolean) {
     const imported = importFile ? await invoke<string | null>("pick_file", { model: true }) : null;
     if (importFile && !imported) return "";
     const progress = new Channel<string>();
     progress.onmessage = (text) => { el("settings-status").textContent = text; };
-    try { await invoke("install_local", { imported, progress }); }
+    try { await invoke("install_local", { modelId, imported, progress }); }
     finally { showState(await invoke("get_settings"), false); }
-    return "Gói Qwen đã sẵn sàng.";
+    return `Đã cài đặt và kích hoạt model ${modelName}.`;
+  }
+
+  function applyUpdateResult(res: UpdateCheckResult, silent: boolean): string {
+    const statusEl = el("update-status");
+    const notesEl = el("update-notes");
+    const installBtn = el<HTMLButtonElement>("install-update-btn");
+    const banner = el("app-update-banner");
+    const bannerText = el("app-update-banner-text");
+
+    if (res.has_update && res.download_url) {
+      pendingUpdate = res;
+      const sizeText = res.size_bytes ? ` (${(res.size_bytes / 1_048_576).toFixed(1)} MB)` : "";
+      const msg = `Có bản cập nhật mới Jarvis v${res.latest_version}${sizeText} — bạn đang dùng v${res.current_version}.`;
+      statusEl.textContent = msg;
+      installBtn.hidden = false;
+      installBtn.textContent = `Cập nhật lên v${res.latest_version}`;
+      bannerText.textContent = msg;
+      banner.hidden = false;
+      if (res.notes) {
+        notesEl.hidden = false;
+        notesEl.textContent = res.notes;
+      } else {
+        notesEl.hidden = true;
+      }
+      return msg;
+    } else {
+      pendingUpdate = null;
+      installBtn.hidden = true;
+      banner.hidden = true;
+      notesEl.hidden = true;
+      const msg = res.notes
+        ? `Bạn đang dùng phiên bản mới nhất (v${res.current_version}). ${res.notes}`
+        : `Bạn đang dùng phiên bản mới nhất (v${res.current_version}).`;
+      if (!silent) statusEl.textContent = msg;
+      return msg;
+    }
+  }
+
+  async function runInstallUpdate() {
+    if (!pendingUpdate?.download_url) return "Chưa có bản cập nhật nào để cài đặt.";
+    const target = pendingUpdate;
+    if (!window.confirm(`Tải và cập nhật Jarvis lên v${target.latest_version} ngay bây giờ? Ứng dụng sẽ tự khởi động lại sau khi cập nhật xong (dữ liệu và cài đặt được giữ nguyên).`)) {
+      return "";
+    }
+    const progress = new Channel<string>();
+    progress.onmessage = (text) => {
+      el("update-status").textContent = text;
+      el("app-update-banner-text").textContent = text;
+    };
+    return await invoke<string>("install_app_update", {
+      downloadUrl: target.download_url,
+      sha256: target.sha256 ?? null,
+      progress,
+    });
   }
 
   function bindHotkeyRecorder(node: HTMLInputElement) {
@@ -1222,7 +2204,61 @@ async function bootMainApp() {
     el("voice-speed-val").textContent = formatSpeed(Number(input("voice-speed").value));
   };
 
+  const toolGroups: { title: string; names: string[] }[] = [
+    {
+      title: "Hệ thống & Chẩn đoán",
+      names: ["get_hardware_status", "diagnose_windows", "take_screenshot", "inspect_active_window", "read_clipboard"],
+    },
+    {
+      title: "Tiện ích, Media & Bộ nhớ",
+      names: ["set_volume", "launch_or_focus_app", "open_url", "search_content", "control_media", "game_capture", "open_folder", "manage_timer", "manage_notes", "remember_fact", "forget_fact", "manage_workspace"],
+    },
+    {
+      title: "Dev · File & Terminal",
+      names: ["list_dir", "read_file", "write_file", "edit_file", "search_files", "run_command"],
+    },
+    {
+      title: "Tự động hóa Windows (2 tầng)",
+      names: ["manage_windows", "send_input", "ui_inspect", "ui_action"],
+    },
+  ];
+  const groupedSet = new Set<string>();
+  for (const grp of toolGroups) {
+    const validNames = grp.names.filter((n) => n in tools);
+    if (!validNames.length) continue;
+    validNames.forEach((n) => groupedSet.add(n));
+    const card = document.createElement("div");
+    card.className = "tool-group";
+    const head = document.createElement("div");
+    head.className = "tool-group-head";
+    const heading = document.createElement("strong");
+    heading.textContent = grp.title;
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "secondary tool-group-toggle";
+    toggleBtn.textContent = "Bật/Tắt nhóm";
+    toggleBtn.onclick = () => {
+      const boxes = validNames.map((n) => input(n));
+      const allChecked = boxes.every((b) => b.checked);
+      boxes.forEach((b) => { b.checked = !allChecked; });
+    };
+    head.append(heading, toggleBtn);
+    const grid = document.createElement("div");
+    grid.className = "tools-grid";
+    for (const name of validNames) {
+      const label = document.createElement("label");
+      label.className = "check";
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.id = name;
+      label.append(box, tools[name]);
+      grid.append(label);
+    }
+    card.append(head, grid);
+    el("tools").append(card);
+  }
   for (const [name, title] of Object.entries(tools)) {
+    if (groupedSet.has(name)) continue;
     const label = document.createElement("label");
     label.className = "check";
     const box = document.createElement("input");
@@ -1231,6 +2267,15 @@ async function bootMainApp() {
     label.append(box, title);
     el("tools").append(label);
   }
+
+  document.querySelectorAll<HTMLButtonElement>("#settings-tabs .tab-btn").forEach((btn) => {
+    btn.onclick = () => setSettingsTab(btn.dataset.settingsTab || "general");
+  });
+  setSettingsTab(activeSettingsTab);
+  input("app-search").oninput = () => renderApps();
+  el("toggle-rail").onclick = () => {
+    el("app-shell").classList.toggle("rail-collapsed");
+  };
 
   el("show-chat").onclick = () => tab(false);
   el("show-settings").onclick = () => tab(true);
@@ -1263,6 +2308,118 @@ async function bootMainApp() {
     el("chat-status").textContent = "Đang dừng khẩn cấp lượt thực thi…";
     void invoke("cancel_turn");
   };
+
+  el("refresh-mcp-catalog").onclick = () => void action(async () => {
+    registryResults = null;
+    await loadMcpCatalog();
+    return "Đã quét lại runtime & danh mục MCP gợi ý.";
+  }, "mcp-status");
+  el("discover-external-mcp").onclick = () => void action(async () => {
+    const items = await invoke<DiscoveredExternalMcp[]>("discover_external_mcp");
+    renderExternalDiscovered(items);
+    return items.length
+      ? `Phát hiện ${items.length} MCP server từ các ứng dụng khác trên máy.`
+      : "Không phát hiện MCP server nào trong Claude Desktop, Cursor, VS Code, Windsurf hay Antigravity.";
+  }, "mcp-status");
+  el("close-external-mcp").onclick = () => {
+    el("mcp-external-box").hidden = true;
+  };
+  el("search-mcp-registry").onclick = () => void action(async () => {
+    const query = input("mcp-catalog-search").value.trim();
+    const items = await invoke<McpCatalogItem[]>("search_mcp_registry", { query });
+    registryResults = items;
+    renderMcpCatalog();
+    return items.length
+      ? `Tìm thấy ${items.length} MCP trên Official MCP Registry.`
+      : "Không tìm thấy MCP tương thích trên Official MCP Registry.";
+  }, "mcp-status");
+  el("reset-mcp-catalog").onclick = () => {
+    registryResults = null;
+    input("mcp-catalog-search").value = "";
+    renderMcpCatalog();
+    el("mcp-status").textContent = "Đã quay lại danh mục MCP gợi ý.";
+  };
+  el("mcp-catalog-search").oninput = () => {
+    if (registryResults === null) renderMcpCatalog();
+  };
+  el("mcp-catalog-search").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      el<HTMLButtonElement>("search-mcp-registry").click();
+    }
+  });
+  el("mcp-chat-suggest-dismiss").onclick = () => {
+    if (activeChatSuggestion) dismissedMcpSuggestions.add(activeChatSuggestion.id);
+    activeChatSuggestion = null;
+    el("mcp-chat-suggest").hidden = true;
+  };
+  el("mcp-chat-suggest-action").onclick = () => {
+    const item = activeChatSuggestion;
+    if (!item) return;
+    const installed = (snapshot?.mcp_servers ?? []).some((s) => s.id === item.id);
+    el("mcp-chat-suggest").hidden = true;
+    activeChatSuggestion = null;
+    if (installed) {
+      wsMcpSelected.add(item.id);
+      renderMcpServers();
+      void action(async () => {
+        await persistAppsToWorkspace();
+        return "";
+      }, "chat-status").then(() => {
+        el("chat-status").textContent = `Đã bật MCP “${item.name}” cho Workspace hiện tại.`;
+      });
+      return;
+    }
+    openSettingsAt("mcp");
+    openCatalogInstallPanel(item);
+  };
+  el("cancel-mcp-install").onclick = () => closeCatalogInstallPanel();
+  el("confirm-mcp-install").onclick = () => void action(async () => {
+    if (!selectedCatalogItem) return "Hãy chọn một MCP gợi ý trước.";
+    const item = selectedCatalogItem;
+    const values: Record<string, string> = {};
+    for (const field of item.fields) {
+      const fieldInput = el("mcp-install-fields").querySelector<HTMLInputElement>(`input[data-field-key="${field.key}"]`);
+      const val = fieldInput?.value.trim() ?? "";
+      if (field.required && !val) {
+        fieldInput?.focus();
+        return `Vui lòng nhập “${field.label}”.`;
+      }
+      if (val) values[field.key] = val;
+    }
+    const enableWs = input("mcp-install-enable-ws").checked;
+    const verify = input("mcp-install-verify").checked;
+    const res = await invoke<{
+      id: string;
+      verified: boolean;
+      count: number;
+      tools: string[];
+      verify_error?: string | null;
+      workspace_mcp_servers?: string[] | null;
+      snapshot: Snapshot;
+    }>("install_mcp_from_catalog", {
+      catalogId: item.id,
+      values,
+      enableInWorkspace: enableWs && workspace ? workspace.active : null,
+      verify,
+      catalogItem: item,
+    });
+    if (res.workspace_mcp_servers && workspace) {
+      workspace.config.mcp_servers = res.workspace_mcp_servers;
+      wsMcpSelected = new Set(res.workspace_mcp_servers);
+    } else if (enableWs) {
+      wsMcpSelected.add(res.id);
+    }
+    closeCatalogInstallPanel();
+    showState(res.snapshot, false);
+    if (verify) {
+      if (res.verified) {
+        return `Đã cài “${item.name}”${enableWs ? ", bật cho Workspace" : ""} và kết nối thành công (${res.count} công cụ).`;
+      }
+      return `Đã lưu “${item.name}”${enableWs ? " và bật cho Workspace" : ""}, nhưng kiểm tra kết nối chưa thành công: ${res.verify_error ?? "không rõ lỗi"}.`;
+    }
+    return `Đã lưu MCP “${item.name}”${enableWs ? " và bật cho Workspace hiện tại" : ""}.`;
+  }, "mcp-status");
 
   select("mcp-transport").onchange = syncMcpTransportFields;
   el("clear-mcp-form").onclick = () => clearMcpForm();
@@ -1428,10 +2585,15 @@ async function bootMainApp() {
     }
   };
 
-  function confirmSessionEdit(rename: boolean) {
+  let editingSessionTargetId: number | null = null;
+  function confirmSessionEdit(rename: boolean, targetId?: number) {
+    if (!view || turn || navigation || settingsBusy) return;
     sessionMenu.hidePopover();
+    hideSessionContextMenu();
+    const id = targetId ?? view.active;
+    editingSessionTargetId = id;
     const title = input("session-title");
-    title.value = el("chat-title").textContent ?? "";
+    title.value = view.sessions.find((s) => s.id === id)?.title.normalize("NFC") ?? (el("chat-title").textContent ?? "");
     title.required = rename;
     el("rename-field").hidden = !rename;
     el("delete-warning").hidden = rename;
@@ -1446,17 +2608,52 @@ async function bootMainApp() {
 
   el("rename-session").onclick = () => confirmSessionEdit(true);
   el("delete-session").onclick = () => confirmSessionEdit(false);
+  el("ctx-rename-session").onclick = () => {
+    const id = contextSessionId;
+    hideSessionContextMenu();
+    if (id != null) confirmSessionEdit(true, id);
+  };
+  el("ctx-delete-session").onclick = () => {
+    const id = contextSessionId;
+    hideSessionContextMenu();
+    if (id != null) confirmSessionEdit(false, id);
+  };
+  document.addEventListener("click", () => hideSessionContextMenu());
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") hideSessionContextMenu(); });
+  // Disable default WebView2 browser context menu (Back / Refresh / Save as / Print)
+  // while preserving native copy/paste inside text inputs and on selected text.
+  document.addEventListener("contextmenu", (event) => {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("#session-list li")) return;
+    const isEditable = !!target?.closest("input, textarea, [contenteditable='true']");
+    const hasSelection = (window.getSelection()?.toString().trim().length ?? 0) > 0;
+    if (!isEditable && !hasSelection) {
+      event.preventDefault();
+    }
+  });
   el("cancel-session-edit").onclick = () => sessionDialog.close();
   el<HTMLFormElement>("session-dialog-form").onsubmit = (event) => {
     event.preventDefault();
     const title = input("session-title");
+    const targetId = editingSessionTargetId ?? view.active;
     const edit: SessionEdit = title.required
-      ? { type: "rename", id: view.active, title: title.value.normalize("NFC") }
-      : { type: "delete", id: view.active };
+      ? { type: "rename", id: targetId, title: title.value.normalize("NFC") }
+      : { type: "delete", id: targetId };
     sessionDialog.close();
     editSession(edit);
   };
-  el("example").onclick = () => { prompt.value = "Kiểm tra mức sử dụng CPU, RAM, GPU và dung lượng ổ đĩa hiện tại."; prompt.focus(); };
+  function autoResizePrompt() {
+    prompt.style.height = "auto";
+    prompt.style.height = `${Math.min(prompt.scrollHeight, 180)}px`;
+  }
+  prompt.addEventListener("input", autoResizePrompt);
+  document.querySelectorAll<HTMLButtonElement>(".welcome-card").forEach((btn) => {
+    btn.onclick = () => {
+      prompt.value = btn.dataset.prompt || "Kiểm tra mức sử dụng CPU, RAM, GPU và dung lượng ổ đĩa hiện tại.";
+      autoResizePrompt();
+      prompt.focus();
+    };
+  });
   el("composer").addEventListener("submit", send);
   prompt.onkeydown = (event) => {
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
@@ -1483,13 +2680,21 @@ async function bootMainApp() {
     return await invoke<string>("test_connection", { workspaceId: workspace.active, useLocal: false });
   });
   el("test-local").onclick = () => void action(() => invoke("test_connection", { workspaceId: workspace.active, useLocal: true }));
-  el("install").onclick = () => void action(() => install(false));
-  el("import").onclick = () => void action(() => install(true));
+  el("check-update-btn").onclick = () => void action(async () => {
+    const customUrl = input("update-url").value.trim();
+    const res = await invoke<UpdateCheckResult>("check_app_update", { customUrl: customUrl || null });
+    return applyUpdateResult(res, false);
+  }, "update-status");
+  el("install-update-btn").onclick = () => void action(() => runInstallUpdate(), "update-status");
+  el("app-update-banner-install").onclick = () => void action(() => runInstallUpdate(), "chat-status");
+  el("app-update-banner-dismiss").onclick = () => {
+    el("app-update-banner").hidden = true;
+  };
   el("remove").onclick = () => {
-    if (window.confirm("Gỡ model Qwen và runtime khỏi máy?")) void action(async () => {
-      await invoke("remove_local");
+    if (window.confirm("Gỡ toàn bộ các model cục bộ và runtime llama.cpp khỏi máy?")) void action(async () => {
+      await invoke("remove_local", { modelId: null });
       showState(await invoke("get_settings"), false);
-      return "Đã gỡ gói Qwen.";
+      return "Đã gỡ toàn bộ gói model cục bộ.";
     });
   };
   el("import-voice-auto").onclick = () => void action(async () => {
@@ -1501,16 +2706,490 @@ async function bootMainApp() {
     showState(updated, true);
     return updated.voice_ready ? "Đã nhập Gói giọng nói." : "";
   });
+  el("download-voice-pack").onclick = () => void action(async () => {
+    const component = select("voice-download-pack").value;
+    const statusEl = el("voice-download-status");
+    statusEl.textContent = "Đang kết nối máy chủ tải gói…";
+    const progress = new Channel<string>();
+    progress.onmessage = (text) => { statusEl.textContent = text; };
+    const [updated, msg] = await invoke<[Snapshot, string]>("download_voice_component", { component, progress });
+    showState(updated, true);
+    return msg;
+  }, "voice-download-status");
   el("remove-voice").onclick = () => {
     if (window.confirm("Gỡ cấu hình Gói giọng nói khỏi hồ sơ hiện tại?")) void action(async () => {
       showState(await invoke<Snapshot>("remove_voice_pack"), true);
       return "Đã gỡ Gói giọng nói.";
     });
   };
+  el("stt-provider").querySelectorAll<HTMLInputElement>("input").forEach((option) => {
+    option.onchange = () => {
+      el("stt-cloud-box").hidden = option.value !== "cloud";
+    };
+  });
+  select("tts-provider").onchange = () => {
+    el("tts-cloud-box").hidden = select("tts-provider").value !== "cloud";
+  };
   el("test-mic").onclick = () => void action(() => invoke<string>("test_mic"));
   el("test-tts-vi").onclick = () => void action(() => invoke<string>("test_tts", { english: false }));
   el("test-tts-en").onclick = () => void action(() => invoke<string>("test_tts", { english: true }));
   el("audit").onclick = () => void action(async () => { await invoke("export_audit"); return ""; });
+  el("export-diagnostics").onclick = () => void action(() => invoke<string>("export_diagnostics"));
+
+  // ── 3-Step Onboarding Wizard ─────────────────────────────────────────────────
+  const obDialog = el<HTMLDialogElement>("onboarding-dialog");
+  let obStep = 1;
+  let obBusy = false;
+  let obChosenLocalId = "qwen3.5-4b";
+
+  fillSelect(
+    select("ob-persona"),
+    personas.map((p) => ({ value: p.value, label: p.label })),
+    "jarvis_ironman",
+  );
+  const syncObPersonaDesc = () => {
+    const found = personas.find((p) => p.value === select("ob-persona").value) ?? personas[0];
+    el("ob-persona-desc").textContent = found.desc;
+  };
+  select("ob-persona").onchange = syncObPersonaDesc;
+  syncObPersonaDesc();
+
+  function setObBusyState(busyNow: boolean) {
+    obBusy = busyNow;
+    obDialog.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLSelectElement>("button, input, select").forEach((node) => {
+      node.disabled = busyNow;
+    });
+  }
+
+  function renderOnboardingLocalCards() {
+    const container = el("ob-local-cards");
+    const catalog = snapshot?.local_models ?? [];
+    const tiers: { id: string; tierLabel: string }[] = [
+      { id: "llama-3.2-3b", tierLabel: "Nhẹ · Laptop / CPU" },
+      { id: "qwen3.5-4b", tierLabel: "Cân bằng · Tiếng Việt tốt" },
+      { id: "gemma-3-4b", tierLabel: "Cân bằng · Hội thoại mượt" },
+      { id: "qwen3.5-9b", tierLabel: "Mạnh · GPU rời 8GB+" },
+    ];
+    const items = tiers
+      .map((t) => ({ tierLabel: t.tierLabel, spec: catalog.find((m) => m.id === t.id) }))
+      .filter((x): x is { tierLabel: string; spec: LocalModelView } => !!x.spec);
+
+    container.replaceChildren(...items.map(({ tierLabel, spec }) => {
+      const card = document.createElement("article");
+      const isSelected = obChosenLocalId === spec.id;
+      card.className = `ob-tier-card${isSelected ? " selected" : ""}`;
+
+      const tag = document.createElement("span");
+      tag.className = "ob-tier-tag";
+      tag.textContent = tierLabel;
+
+      const title = document.createElement("strong");
+      title.textContent = `${spec.name} (${spec.size_label})`;
+
+      const ratings = document.createElement("div");
+      ratings.className = "local-ratings";
+      ratings.append(
+        renderRatingRow("Chất lượng", spec.quality_score, "quality"),
+        renderRatingRow("Tốc độ", spec.speed_score, "speed"),
+      );
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.disabled = obBusy;
+      if (spec.installed) {
+        btn.className = isSelected ? "primary" : "secondary";
+        btn.textContent = isSelected ? "✓ Đã cài & Đang chọn" : "Chọn dùng";
+        btn.onclick = () => {
+          obChosenLocalId = spec.id;
+          renderOnboardingLocalCards();
+          el("ob-step1-status").textContent = `Đã chọn model cục bộ ${spec.name}.`;
+        };
+      } else {
+        btn.className = "primary";
+        btn.textContent = `Tải ngay (${spec.size_label})`;
+        btn.onclick = () => void (async () => {
+          if (obBusy) return;
+          setObBusyState(true);
+          const st = el("ob-step1-status");
+          st.textContent = `Đang bắt đầu tải ${spec.name}…`;
+          const progress = new Channel<string>();
+          progress.onmessage = (msg) => { st.textContent = msg; };
+          try {
+            await invoke("install_local", { modelId: spec.id, imported: null, progress });
+            obChosenLocalId = spec.id;
+            const snap = await invoke<Snapshot>("get_settings");
+            showState(snap, true);
+            st.textContent = `✓ Đã tải và kích hoạt ${spec.name}! Bấm Tiếp tục để sang bước Giọng nói.`;
+          } catch (err) {
+            st.textContent = String(err);
+          } finally {
+            setObBusyState(false);
+            renderOnboardingLocalCards();
+          }
+        })();
+      }
+
+      card.append(tag, title, ratings, btn);
+      return card;
+    }));
+  }
+
+  function syncOnboardingStepUI() {
+    el("ob-step-1").hidden = obStep !== 1;
+    el("ob-step-2").hidden = obStep !== 2;
+    el("ob-step-3").hidden = obStep !== 3;
+    el("ob-back").hidden = obStep === 1;
+    el("ob-next").textContent = obStep === 3 ? "Bắt đầu dùng Jarvis" : "Tiếp tục";
+    el("ob-skip").textContent = obStep === 3 ? "Để mặc định & Hoàn tất" : "Bỏ qua bước này";
+
+    document.querySelectorAll<HTMLElement>("[data-ob-pill]").forEach((pill) => {
+      const n = Number(pill.dataset.obPill);
+      pill.classList.toggle("active", n === obStep);
+      pill.classList.toggle("done", n < obStep);
+    });
+
+    if (obStep === 1) {
+      renderOnboardingLocalCards();
+    } else if (obStep === 2 && snapshot) {
+      fillSelect(
+        select("ob-mic"),
+        [{ value: "", label: "Mặc định của Windows" }, ...snapshot.devices.mics.map((m) => ({ value: m, label: m }))],
+        snapshot.settings.voice.mic || "",
+      );
+      const sttMode = snapshot.settings.voice.stt_provider || "local";
+      el("ob-stt-mode").querySelectorAll<HTMLInputElement>("input").forEach((r) => {
+        r.checked = r.value === sttMode;
+      });
+      el("ob-stt-dl-row").hidden = sttMode === "cloud";
+      const badge = el("ob-tts-badge");
+      if (snapshot.piper_status?.has_vi) {
+        badge.textContent = "✓ Piper Việt đã cài";
+        el("ob-dl-piper-vi").textContent = "Cài lại giọng Việt Piper";
+        el("ob-dl-piper-vi").className = "secondary";
+      } else if (snapshot.voice_ready) {
+        badge.textContent = "✓ Gói giọng nói sẵn sàng";
+      } else {
+        badge.textContent = "Chưa cài (~75 MB)";
+        el("ob-dl-piper-vi").textContent = "Tải giọng Việt Piper (~75 MB)";
+        el("ob-dl-piper-vi").className = "primary";
+      }
+    } else if (obStep === 3 && snapshot) {
+      select("ob-persona").value = snapshot.settings.persona_preset || "jarvis_ironman";
+      input("ob-user-title").value = snapshot.settings.user_title || "bạn";
+      syncObPersonaDesc();
+    }
+  }
+
+  function openOnboarding(startStep = 1) {
+    if (!snapshot) return;
+    obStep = startStep;
+    obChosenLocalId = snapshot.settings.local_model || "qwen3.5-4b";
+    const isLocalMode = snapshot.settings.local_only;
+    el("ob-ai-mode").querySelectorAll<HTMLInputElement>("input").forEach((r) => {
+      r.checked = r.value === (isLocalMode ? "local" : "cloud");
+    });
+    el("ob-cloud-pane").hidden = isLocalMode;
+    el("ob-local-pane").hidden = !isLocalMode;
+    input("ob-base-url").value = snapshot.settings.base_url || "";
+    input("ob-api-key").value = "";
+    input("ob-api-key").placeholder = snapshot.has_key ? "Đã lưu API key (để trống nếu giữ nguyên)" : "sk-...";
+    input("ob-model").value = workspace?.config.model || "";
+    el("ob-step1-status").textContent = "";
+    el("ob-step2-status").textContent = "";
+    el("ob-step3-status").textContent = "";
+    syncOnboardingStepUI();
+    if (!obDialog.open) obDialog.showModal();
+  }
+
+  async function finishOnboardingDismiss() {
+    try {
+      const snap = await invoke<Snapshot>("complete_onboarding");
+      showState(snap, true);
+    } catch { /* ignore */ }
+    if (obDialog.open) obDialog.close();
+    tab(false);
+  }
+
+  el("reopen-onboarding").onclick = () => openOnboarding(1);
+  el("ob-skip-top").onclick = () => void finishOnboardingDismiss();
+  obDialog.addEventListener("cancel", (e) => {
+    e.preventDefault();
+    if (!obBusy) void finishOnboardingDismiss();
+  });
+
+  el("ob-ai-mode").querySelectorAll<HTMLInputElement>("input").forEach((radio) => {
+    radio.onchange = () => {
+      const localChosen = radio.value === "local" && radio.checked;
+      el("ob-cloud-pane").hidden = localChosen;
+      el("ob-local-pane").hidden = !localChosen;
+      if (localChosen) renderOnboardingLocalCards();
+    };
+  });
+
+  document.querySelectorAll<HTMLButtonElement>(".ob-preset-btn").forEach((btn) => {
+    btn.onclick = () => {
+      input("ob-base-url").value = btn.dataset.url || "";
+      input("ob-api-key").focus();
+    };
+  });
+
+  el("ob-fetch-models").onclick = () => void (async () => {
+    if (obBusy) return;
+    setObBusyState(true);
+    const st = el("ob-step1-status");
+    st.textContent = "Đang tải danh sách model từ endpoint…";
+    try {
+      const models = await invoke<string[]>("list_cloud_models", {
+        baseUrl: input("ob-base-url").value.trim(),
+        apiKey: input("ob-api-key").value.trim(),
+      });
+      populateModelChoices(models);
+      const obPicker = select("ob-model-picker");
+      obPicker.hidden = !models.length;
+      obPicker.replaceChildren(
+        ...[{ id: "", label: `— Chọn nhanh từ ${models.length} model —` }, ...models.map((id) => ({ id, label: id }))].map(({ id, label }) => {
+          const opt = document.createElement("option");
+          opt.value = id;
+          opt.textContent = label;
+          return opt;
+        }),
+      );
+      if (!input("ob-model").value.trim() && models.length) {
+        input("ob-model").value = models[0];
+        obPicker.value = models[0];
+      }
+      st.textContent = `✓ Tìm thấy ${models.length} model.`;
+    } catch (err) {
+      st.textContent = String(err);
+    } finally {
+      setObBusyState(false);
+    }
+  })();
+
+  select("ob-model-picker").onchange = () => {
+    const val = select("ob-model-picker").value;
+    if (val) input("ob-model").value = val;
+  };
+
+  el("ob-stt-mode").querySelectorAll<HTMLInputElement>("input").forEach((r) => {
+    r.onchange = () => {
+      el("ob-stt-dl-row").hidden = r.value === "cloud" && r.checked;
+    };
+  });
+
+  async function downloadInOnboarding(component: string) {
+    if (obBusy) return;
+    setObBusyState(true);
+    const st = el("ob-step2-status");
+    st.textContent = "Đang kết nối tải gói…";
+    const progress = new Channel<string>();
+    progress.onmessage = (msg) => { st.textContent = msg; };
+    try {
+      const [updated, msg] = await invoke<[Snapshot, string]>("download_voice_component", { component, progress });
+      showState(updated, true);
+      st.textContent = `✓ ${msg}`;
+    } catch (err) {
+      st.textContent = String(err);
+    } finally {
+      setObBusyState(false);
+      syncOnboardingStepUI();
+    }
+  }
+
+  el("ob-dl-whisper").onclick = () => void downloadInOnboarding("whisper_small_q5");
+  el("ob-dl-vulkan").onclick = () => void downloadInOnboarding("whisper_vulkan_gpu");
+  el("ob-dl-piper-vi").onclick = () => void downloadInOnboarding("piper_vi_standalone");
+
+  el("ob-test-mic").onclick = () => void (async () => {
+    if (obBusy || !snapshot) return;
+    setObBusyState(true);
+    const st = el("ob-step2-status");
+    st.textContent = "Hãy nói thử vào micro trong 2,5 giây…";
+    try {
+      const chosenMic = select("ob-mic").value;
+      const chosenStt = el("ob-stt-mode").querySelector<HTMLInputElement>("input:checked")?.value || "local";
+      if (chosenMic !== snapshot.settings.voice.mic || chosenStt !== snapshot.settings.voice.stt_provider) {
+        const nextSettings: Settings = {
+          ...snapshot.settings,
+          voice: { ...snapshot.settings.voice, mic: chosenMic, stt_provider: chosenStt },
+        };
+        const saved = await invoke<Snapshot>("save_settings", {
+          settings: nextSettings,
+          apiKey: "",
+          deleteKey: false,
+          sttApiKey: "",
+          deleteSttKey: false,
+          ttsApiKey: "",
+          deleteTtsKey: false,
+        });
+        showState(saved, true);
+      }
+      st.textContent = await invoke<string>("test_mic");
+    } catch (err) {
+      st.textContent = String(err);
+    } finally {
+      setObBusyState(false);
+    }
+  })();
+
+  el("ob-test-tts").onclick = () => void (async () => {
+    if (obBusy) return;
+    setObBusyState(true);
+    const st = el("ob-step2-status");
+    st.textContent = "Đang phát thử giọng nói tiếng Việt…";
+    try {
+      st.textContent = await invoke<string>("test_tts", { english: false });
+    } catch (err) {
+      st.textContent = String(err);
+    } finally {
+      setObBusyState(false);
+    }
+  })();
+
+  el("ob-back").onclick = () => {
+    if (obBusy || obStep <= 1) return;
+    obStep -= 1;
+    syncOnboardingStepUI();
+  };
+
+  el("ob-skip").onclick = () => {
+    if (obBusy) return;
+    if (obStep < 3) {
+      obStep += 1;
+      syncOnboardingStepUI();
+    } else {
+      void finishOnboardingDismiss();
+    }
+  };
+
+  el("ob-next").onclick = () => void (async () => {
+    if (obBusy || !snapshot) return;
+    setObBusyState(true);
+    try {
+      if (obStep === 1) {
+        const aiMode = el("ob-ai-mode").querySelector<HTMLInputElement>("input:checked")?.value || "cloud";
+        if (aiMode === "cloud") {
+          const urlVal = input("ob-base-url").value.trim();
+          const keyVal = input("ob-api-key").value.trim();
+          let modelVal = input("ob-model").value.trim();
+          if (urlVal || keyVal) {
+            const nextSettings: Settings = {
+              ...snapshot.settings,
+              base_url: urlVal,
+              local_only: false,
+            };
+            const saved = await invoke<Snapshot>("save_settings", {
+              settings: nextSettings,
+              apiKey: keyVal,
+              deleteKey: false,
+              sttApiKey: "",
+              deleteSttKey: false,
+              ttsApiKey: "",
+              deleteTtsKey: false,
+            });
+            showState(saved, true);
+            if (!modelVal && saved.has_key && saved.settings.base_url) {
+              try {
+                const models = await invoke<string[]>("list_cloud_models", { baseUrl: saved.settings.base_url, apiKey: "" });
+                if (models.length) modelVal = models[0];
+              } catch { /* optional */ }
+            }
+            if (modelVal && workspace) {
+              workspace.config = await invoke<WorkspaceConfig>("save_workspace", {
+                workspaceId: workspace.active,
+                model: modelVal,
+                reasoningEffort: workspace.config.reasoning_effort ?? "",
+                personaPreset: workspace.config.persona_preset ?? "",
+                rules: workspace.config.rules,
+                tools: workspace.config.tools,
+                apps: workspace.config.apps,
+                speakReplies: workspace.config.speak_replies ?? "",
+                lowVram: !!workspace.config.low_vram,
+                allowClipboard: workspace.config.allow_clipboard ?? true,
+                allowVision: workspace.config.allow_vision ?? true,
+                mcpServers: workspace.config.mcp_servers ?? [],
+              });
+              input("model").value = workspace.config.model;
+            }
+          }
+        } else {
+          const nextSettings: Settings = {
+            ...snapshot.settings,
+            local_only: true,
+            local_model: obChosenLocalId,
+          };
+          const saved = await invoke<Snapshot>("save_settings", {
+            settings: nextSettings,
+            apiKey: "",
+            deleteKey: false,
+            sttApiKey: "",
+            deleteSttKey: false,
+            ttsApiKey: "",
+            deleteTtsKey: false,
+          });
+          showState(saved, true);
+        }
+        obStep = 2;
+        syncOnboardingStepUI();
+      } else if (obStep === 2) {
+        const chosenMic = select("ob-mic").value;
+        const chosenStt = el("ob-stt-mode").querySelector<HTMLInputElement>("input:checked")?.value || "local";
+        const nextSettings: Settings = {
+          ...snapshot.settings,
+          voice: {
+            ...snapshot.settings.voice,
+            mic: chosenMic,
+            stt_provider: chosenStt,
+          },
+        };
+        const saved = await invoke<Snapshot>("save_settings", {
+          settings: nextSettings,
+          apiKey: "",
+          deleteKey: false,
+          sttApiKey: "",
+          deleteSttKey: false,
+          ttsApiKey: "",
+          deleteTtsKey: false,
+        });
+        showState(saved, true);
+        obStep = 3;
+        syncOnboardingStepUI();
+      } else {
+        const chosenPersona = select("ob-persona").value || "jarvis_ironman";
+        const chosenTitle = input("ob-user-title").value.trim() || "bạn";
+        const createPresets = input("ob-create-presets").checked;
+        const nextSettings: Settings = {
+          ...snapshot.settings,
+          persona_preset: chosenPersona,
+          user_title: chosenTitle,
+          onboarding_done: true,
+        };
+        const saved = await invoke<Snapshot>("save_settings", {
+          settings: nextSettings,
+          apiKey: "",
+          deleteKey: false,
+          sttApiKey: "",
+          deleteSttKey: false,
+          ttsApiKey: "",
+          deleteTtsKey: false,
+        });
+        showState(saved, true);
+        if (createPresets) {
+          try {
+            await invoke<string>("create_preset_workspaces");
+            showWorkspace(await invoke<WorkspaceView>("get_workspace"));
+          } catch { /* non-fatal */ }
+        }
+        obDialog.close();
+        tab(false);
+      }
+    } catch (err) {
+      const targetStatus = obStep === 1 ? "ob-step1-status" : obStep === 2 ? "ob-step2-status" : "ob-step3-status";
+      el(targetStatus).textContent = String(err);
+    } finally {
+      setObBusyState(false);
+    }
+  })();
   async function persistAppsToWorkspace() {
     workspace.config = await invoke<WorkspaceConfig>("save_workspace", {
       workspaceId: workspace.active,
@@ -1604,7 +3283,8 @@ async function bootMainApp() {
         if (payload.phase === "text" && payload.value) {
           turn.text += payload.value;
           if (isCurrent) {
-            document.getElementById("streaming-response")?.append(payload.value);
+            const streamEl = document.getElementById("streaming-response");
+            if (streamEl) streamEl.replaceChildren(renderMarkdown(turn.text));
             messages.scrollTop = messages.scrollHeight;
           }
         } else if (payload.phase === "status" && payload.value) {
@@ -1647,7 +3327,18 @@ async function bootMainApp() {
     const [initial, initialWorkspace] = await Promise.all([invoke<Snapshot>("get_settings"), invoke<WorkspaceView>("get_workspace")]);
     showState(initial, true);
     showWorkspace(initialWorkspace);
+    void loadMcpCatalog();
+    if (initial.settings.auto_check_updates ?? true) {
+      window.setTimeout(() => {
+        void invoke<UpdateCheckResult>("check_app_update", { customUrl: null })
+          .then((res) => applyUpdateResult(res, true))
+          .catch(() => {});
+      }, 3000);
+    }
     tab(false);
+    if (!initial.settings.onboarding_done) {
+      openOnboarding(1);
+    }
   } catch (error) {
     el("chat-status").textContent = String(error);
   } finally { busy(); }

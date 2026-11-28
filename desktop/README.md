@@ -25,10 +25,26 @@ Trong thanh bên, bấm **Workspace** để tạo mới, chuyển đổi hoặc 
 - **Hệ thống, Giải trí & Cá nhân hóa:**
   - `get_hardware_status` (CPU/RAM/GPU DXGI VRAM/Disk), `diagnose_windows`, `set_volume`, `control_media`, `launch_or_focus_app`, `open_url`, `search_content`, `take_screenshot`, `game_capture`, `open_folder`, `manage_timer`, `manage_notes`, `read_clipboard`, `remember_fact`, `forget_fact`.
 
-### Giọng nói Việt–Anh & Điều khiển rảnh tay
-- Trong **Giọng nói Việt–Anh & Phím tắt**, bấm **Tự nhận gói cục bộ** (hoặc **Chọn thư mục gói**) để nạp `whisper-server.exe` cùng giọng đọc tiếng Việt **Hải Đăng** (`VieNeu-TTS v3 Turbo`) và tiếng Anh `Piper`.
+### Giọng nói Việt–Anh Zero-Setup, GPU Vulkan & Điều khiển rảnh tay
+- **Onboarding 3 bước cho máy mới:** Lần đầu mở Jarvis trên máy sạch, hộp thoại thiết lập nhanh giúp chọn **Cloud API** hoặc **Model AI Cục bộ** (Llama 3.2 3B / Qwen 3.5 4B / Gemma 3 4B / Qwen 3.5 9B), kiểm tra Micro, tải nhanh giọng đọc/STT và chọn tính cách chỉ trong 1–2 phút.
+- **TTS tiếng Việt Zero-Setup (Không cần Python):** Trong **Cài đặt → Giọng nói**, tải 1-click gói **Piper Standalone tiếng Việt** (`piper.exe` + `vi_VN-vais1000-medium.onnx`, ~75 MB) hoặc bật **Cloud TTS** (`/v1/audio/speech`). Chế độ `Tự động` thông minh chuyển đổi theo thứ tự: `VieNeu/Python cục bộ` → `Piper Standalone` → `Cloud TTS` → `Windows SAPI`.
+- **Tăng tốc STT đa hãng qua GPU Vulkan:** Tải 1-click **Whisper Runtime GPU Vulkan** chạy được trên cả NVIDIA, AMD và Intel Arc (tự động fallback sang CPU nếu thiếu driver/VRAM).
 - Mặc định giữ `Ctrl+Shift+Space` để nói (hoặc chuyển sang **Bấm để nói / tự ngắt**), `Ctrl+Shift+X` để ngắt phát / dừng khẩn cấp, `Ctrl+Shift+J` để mở cửa sổ chính.
 - Hỗ trợ **Mini Overlay** không chiếm focus khi đang code hay chơi game toàn màn hình, **Audio Ducking** và **Wake Word linh hoạt (“Jarvis”)**.
+
+### Chẩn đoán lỗi 1-Click & Phát hành Tự động (Release / In-App Update)
+- **Báo cáo chẩn đoán 1-click:** Bấm **Xuất báo cáo chẩn đoán** ở thanh dưới cùng trang **Cài đặt** để xuất tệp `.txt` chứa phiên bản Jarvis, Windows, GPU/VRAM, danh sách model/MCP, trạng thái âm thanh và 200 dòng log vận hành gần nhất (`%LOCALAPPDATA%\Jarvis\diagnostics.log` tự xoay vòng 512 KB và lọc bỏ mọi API key/token nhạy cảm).
+- **Đồng bộ phiên bản & Phát hành qua GitHub Actions:**
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\tools\bump-version.ps1 0.1.1
+  git commit -am "chore(release): v0.1.1"
+  git tag v0.1.1
+  git push origin master --tags
+  ```
+  Workflow `.github/workflows/release.yml` tự động chạy kiểm thử, đóng gói `Jarvis_<ver>_x64-setup.exe`, tạo `latest.json` và đính kèm mã kiểm tra `SHA256: <hash>` vào GitHub Release để trình **Cập nhật trong ứng dụng** xác thực toàn vẹn.
+- **Ký số ứng dụng (Code Signing chống cảnh báo SmartScreen):**
+  - Với dự án mã nguồn mở: đăng ký miễn phí qua **SignPath Foundation**, hoặc dùng chứng chỉ Authenticode OV/EV / Azure Trusted Signing.
+  - Để ký tự động trên GitHub Actions, thêm 2 Repository Secrets: `WINDOWS_CERTIFICATE_P12_BASE64` (nội dung tệp `.pfx`/`.p12` mã hóa Base64) và `WINDOWS_CERTIFICATE_PASSWORD`.
 
 ## Build từ mã nguồn
 
