@@ -721,5 +721,43 @@
       </div>
     </div>
   </dialog>
+  <dialog id="app-scan-dialog" class="app-scan-dialog" aria-labelledby="app-scan-title">
+    <div class="app-scan-header">
+      <div>
+        <h2 id="app-scan-title">Chọn ứng dụng (.exe) để thêm</h2>
+        <p id="app-scan-summary" class="hint app-scan-sub">Tick chọn các tệp thực thi (.exe) bạn muốn thêm vào Workspace (có thể sửa tên trực tiếp).</p>
+      </div>
+      <button type="button" id="app-scan-close" class="icon-button" aria-label="Đóng" title="Đóng">×</button>
+    </div>
+    <div class="app-scan-toolbar">
+      <input id="app-scan-filter" type="search" autocomplete="off" placeholder="Lọc theo tên hoặc đường dẫn .exe…">
+      <label class="check app-scan-inline-check"><input id="app-scan-only-main" type="checkbox">Chỉ hiện tệp chính</label>
+    </div>
+    <div class="app-scan-table-wrap">
+      <table class="app-scan-table">
+        <thead>
+          <tr>
+            <th class="col-check"><input id="app-scan-select-all" type="checkbox" aria-label="Chọn hoặc bỏ chọn tất cả đang hiển thị"></th>
+            <th class="col-name">Tên ứng dụng</th>
+            <th class="col-path">Đường dẫn (.exe)</th>
+          </tr>
+        </thead>
+        <tbody id="app-scan-tbody"></tbody>
+      </table>
+    </div>
+    <p id="app-scan-status" class="status" role="status"></p>
+    <div class="app-scan-footer">
+      <div class="app-scan-footer-left">
+        <button type="button" id="app-scan-browse" class="secondary">Chọn tệp .exe…</button>
+        <button type="button" id="app-scan-folder" class="secondary">Quét thư mục…</button>
+        <button type="button" id="app-scan-detect" class="secondary">Quét ứng dụng trên máy</button>
+        <label class="check app-scan-inline-check"><input id="app-scan-hide-imported" type="checkbox" checked>Ẩn ứng dụng đã thêm</label>
+      </div>
+      <div class="app-scan-footer-right">
+        <button type="button" id="app-scan-add" class="primary">Thêm ứng dụng (0)</button>
+        <button type="button" id="app-scan-cancel" class="secondary">Hủy</button>
+      </div>
+    </div>
+  </dialog>
 </body>
 </html>

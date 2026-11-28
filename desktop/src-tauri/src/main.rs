@@ -545,6 +545,72 @@ async fn scan_installed_apps(app: AppHandle) -> Outcome<Option<BTreeMap<String, 
 }
 
 #[tauri::command]
+async fn scan_app_candidates(
+    app: AppHandle,
+) -> Outcome<Option<Vec<windows_tools::ScannedAppCandidate>>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut builder = app
+        .dialog()
+        .file()
+        .set_title("Chọn thư mục chứa ứng dụng cần quét (.exe)");
+    if let Some(win) = app.get_webview_window("main") {
+        builder = builder.set_parent(&win);
+    }
+    builder.pick_folder(move |picked| {
+        let _ = tx.send(picked);
+    });
+    let Some(picked) = rx.await.map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let folder = picked.into_path().map_err(|e| e.to_string())?;
+    let found = tauri::async_runtime::spawn_blocking(move || {
+        windows_tools::scan_app_candidates(&folder)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(Some(found))
+}
+
+#[tauri::command]
+async fn browse_app_candidates(app: AppHandle) -> Outcome<Vec<windows_tools::ScannedAppCandidate>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut builder = app
+        .dialog()
+        .file()
+        .set_title("Chọn một hoặc nhiều tệp ứng dụng (.exe)")
+        .add_filter("Ứng dụng Windows (.exe)", &["exe"]);
+    if let Some(win) = app.get_webview_window("main") {
+        builder = builder.set_parent(&win);
+    }
+    builder.pick_files(move |picked| {
+        let _ = tx.send(picked);
+    });
+    let Some(files) = rx.await.map_err(|e| e.to_string())? else {
+        return Ok(Vec::new());
+    };
+    let paths: Vec<PathBuf> = files
+        .into_iter()
+        .filter_map(|p| p.into_path().ok())
+        .collect();
+    let candidates = tauri::async_runtime::spawn_blocking(move || {
+        paths
+            .iter()
+            .filter_map(|p| windows_tools::build_app_candidate(p, None))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(candidates)
+}
+
+#[tauri::command]
+async fn detect_installed_app_candidates() -> Outcome<Vec<windows_tools::ScannedAppCandidate>> {
+    tauri::async_runtime::spawn_blocking(windows_tools::discover_app_candidates)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn set_autostart(app: AppHandle, enabled: bool) -> Outcome<()> {
     let autostart = app.autolaunch();
     (if enabled {
@@ -4196,6 +4262,9 @@ fn main() {
             save_settings,
             complete_onboarding,
             scan_installed_apps,
+            scan_app_candidates,
+            browse_app_candidates,
+            detect_installed_app_candidates,
             set_autostart,
             pick_file,
             pick_folder,
@@ -4827,6 +4896,17 @@ mod tests {
         assert!(scanned.contains_key("AwesomeApp"));
         assert!(scanned.contains_key("SubTool"));
         assert!(!scanned.values().any(|p| p.contains("unins000") || p.contains("ignored")));
+
+        // Playnite-style candidate scanner preserves multiple .exe files in the same folder
+        fs::create_dir_all(scan_dir.path().join("MyGame")).unwrap();
+        fs::write(scan_dir.path().join("MyGame/Launcher.exe"), b"mz").unwrap();
+        fs::write(scan_dir.path().join("MyGame/GameClient.exe"), b"mz").unwrap();
+        let candidates = windows_tools::scan_app_candidates(scan_dir.path()).unwrap();
+        assert!(candidates.iter().any(|c| c.path.ends_with("Launcher.exe")));
+        assert!(candidates.iter().any(|c| c.path.ends_with("GameClient.exe")));
+        assert!(candidates.iter().any(|c| c.name == "AwesomeApp" && c.recommended));
+        assert!(candidates.iter().any(|c| c.path.contains("unins000.exe") && !c.recommended));
+        assert!(!candidates.iter().any(|c| c.path.contains("node_modules")));
 
         assert!(validate(&settings, &ws_cfg, "shell", "{}").is_err());
         settings.tools.clear();

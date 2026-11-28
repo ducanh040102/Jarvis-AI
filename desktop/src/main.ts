@@ -100,6 +100,16 @@ interface WorkspaceConfig {
 }
 interface WorkspaceView { active: number; entries: { id: number; name: string }[]; config: WorkspaceConfig; chat: SessionView }
 interface OverlayState { phase: string; detail: string }
+interface ScannedAppCandidate {
+  name: string;
+  path: string;
+  icon_data_url?: string | null;
+  recommended: boolean;
+}
+interface AppScanItem extends ScannedAppCandidate {
+  selected: boolean;
+  imported: boolean;
+}
 interface BackgroundTurnEvent {
   phase: "started" | "text" | "status" | "tool" | "tool_step" | "finished";
   workspace: number; session: number; prompt?: string; value?: string; step?: ToolStepPayload;
@@ -3224,29 +3234,308 @@ async function bootMainApp() {
     await persistAppsToWorkspace();
     return `Đã thêm “${name}” và lưu ngay vào workspace.`;
   }, "apps-status");
-  el("scan-apps").onclick = () => void action(async () => {
-    const discovered = await invoke<Record<string, string> | null>("scan_installed_apps");
-    if (!discovered) return "";
-    const totalFound = Object.keys(discovered).length;
-    if (totalFound === 0) {
-      return "Không tìm thấy tệp .exe ứng dụng phù hợp trong thư mục đã chọn.";
+  const appScanDialog = el<HTMLDialogElement>("app-scan-dialog");
+  let appScanItems: AppScanItem[] = [];
+  let appScanBusy = false;
+
+  function setAppScanBusy(busyNow: boolean) {
+    appScanBusy = busyNow;
+    appScanDialog.querySelectorAll<HTMLButtonElement | HTMLInputElement>("button, input").forEach((node) => {
+      node.disabled = busyNow;
+    });
+    if (!busyNow) syncAppScanAddButton();
+  }
+
+  function existingAppPathsLower(): Set<string> {
+    return new Set(Object.values(apps).map((p) => p.toLowerCase()));
+  }
+
+  function filteredAppScanItems(): AppScanItem[] {
+    const q = input("app-scan-filter").value.trim().toLowerCase();
+    const hideImported = input("app-scan-hide-imported").checked;
+    const onlyMain = input("app-scan-only-main").checked;
+    return appScanItems.filter((item) => {
+      if (hideImported && item.imported) return false;
+      if (onlyMain && !item.recommended) return false;
+      if (q && !item.name.toLowerCase().includes(q) && !item.path.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }
+
+  function syncAppScanAddButton() {
+    const selectedCount = appScanItems.filter((i) => i.selected).length;
+    const addBtn = el<HTMLButtonElement>("app-scan-add");
+    addBtn.textContent = `Thêm ứng dụng (${selectedCount})`;
+    addBtn.disabled = appScanBusy || selectedCount === 0;
+
+    const visible = filteredAppScanItems();
+    const selectableVisible = visible.filter((i) => !i.imported);
+    const selectAllBox = input("app-scan-select-all");
+    if (!selectableVisible.length) {
+      selectAllBox.checked = false;
+      selectAllBox.indeterminate = false;
+    } else {
+      const checkedVisible = selectableVisible.filter((i) => i.selected).length;
+      selectAllBox.checked = checkedVisible === selectableVisible.length;
+      selectAllBox.indeterminate = checkedVisible > 0 && checkedVisible < selectableVisible.length;
     }
-    const existingPaths = new Set(Object.values(apps).map((p) => p.toLowerCase()));
-    let added = 0;
-    for (const [name, path] of Object.entries(discovered)) {
-      if (!apps[name] && !existingPaths.has(path.toLowerCase())) {
-        apps[name] = path;
-        existingPaths.add(path.toLowerCase());
-        added += 1;
+    el("app-scan-summary").textContent =
+      `Tìm thấy ${appScanItems.length} tệp .exe · Đang hiện ${visible.length} · Đã chọn ${selectedCount}`;
+  }
+
+  function renderAppScanTable() {
+    const tbody = el("app-scan-tbody");
+    const visible = filteredAppScanItems();
+    if (!visible.length) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 3;
+      td.className = "hint";
+      td.style.padding = "18px 12px";
+      td.style.textAlign = "center";
+      td.textContent = appScanItems.length
+        ? "Không có tệp .exe nào khớp bộ lọc (thử bỏ chọn “Ẩn ứng dụng đã thêm” hoặc xóa từ khóa lọc)."
+        : "Chưa có tệp .exe nào. Bấm “Quét thư mục…”, “Chọn tệp .exe…” hoặc “Quét ứng dụng trên máy”.";
+      tr.append(td);
+      tbody.replaceChildren(tr);
+      syncAppScanAddButton();
+      return;
+    }
+
+    tbody.replaceChildren(...visible.map((item) => {
+      const tr = document.createElement("tr");
+      if (item.selected) tr.classList.add("selected");
+      if (item.imported) tr.classList.add("imported");
+
+      const tdCheck = document.createElement("td");
+      tdCheck.className = "col-check";
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.className = "app-scan-check";
+      box.checked = item.selected;
+      box.disabled = appScanBusy;
+      box.setAttribute("aria-label", `Chọn ${item.name}`);
+      box.onclick = (e) => e.stopPropagation();
+      box.onchange = () => {
+        item.selected = box.checked;
+        tr.classList.toggle("selected", item.selected);
+        syncAppScanAddButton();
+      };
+      tdCheck.append(box);
+
+      const tdName = document.createElement("td");
+      tdName.className = "col-name";
+      const nameCell = document.createElement("div");
+      nameCell.className = "app-scan-name-cell";
+
+      if (item.icon_data_url) {
+        const img = document.createElement("img");
+        img.className = "app-scan-icon";
+        img.src = item.icon_data_url;
+        img.alt = "";
+        nameCell.append(img);
+      } else {
+        const fallbackIcon = document.createElement("span");
+        fallbackIcon.className = "app-scan-icon-fallback";
+        fallbackIcon.textContent = "EXE";
+        nameCell.append(fallbackIcon);
+      }
+
+      const nameInp = document.createElement("input");
+      nameInp.type = "text";
+      nameInp.className = "app-scan-name-input";
+      nameInp.value = item.name;
+      nameInp.maxLength = 80;
+      nameInp.title = "Bấm để sửa tên hiển thị của ứng dụng";
+      nameInp.onclick = (e) => e.stopPropagation();
+      nameInp.oninput = () => {
+        item.name = nameInp.value;
+      };
+      nameCell.append(nameInp);
+
+      if (item.imported) {
+        const badge = document.createElement("span");
+        badge.className = "app-scan-badge";
+        badge.textContent = "Đã có";
+        nameCell.append(badge);
+      }
+      tdName.append(nameCell);
+
+      const tdPath = document.createElement("td");
+      tdPath.className = "col-path";
+      const pathSpan = document.createElement("span");
+      pathSpan.className = "app-scan-path";
+      pathSpan.textContent = item.path;
+      pathSpan.title = item.path;
+      tdPath.append(pathSpan);
+
+      tr.onclick = () => {
+        if (appScanBusy) return;
+        item.selected = !item.selected;
+        box.checked = item.selected;
+        tr.classList.toggle("selected", item.selected);
+        syncAppScanAddButton();
+      };
+
+      tr.append(tdCheck, tdName, tdPath);
+      return tr;
+    }));
+    syncAppScanAddButton();
+  }
+
+  function loadScanCandidates(candidates: ScannedAppCandidate[], autoSelectNew: boolean, append: boolean) {
+    const existing = existingAppPathsLower();
+    if (!append) {
+      appScanItems = candidates.map((c) => {
+        const imported = existing.has(c.path.toLowerCase());
+        return { ...c, imported, selected: autoSelectNew && !imported };
+      });
+    } else {
+      const seen = new Set(appScanItems.map((i) => i.path.toLowerCase()));
+      for (const c of candidates) {
+        const key = c.path.toLowerCase();
+        const imported = existing.has(key);
+        const existingItem = appScanItems.find((i) => i.path.toLowerCase() === key);
+        if (existingItem) {
+          existingItem.imported = imported;
+          if (autoSelectNew && !imported) existingItem.selected = true;
+        } else if (!seen.has(key)) {
+          seen.add(key);
+          appScanItems.push({ ...c, imported, selected: autoSelectNew && !imported });
+        }
       }
     }
-    renderApps();
-    if (added > 0) {
-      await persistAppsToWorkspace();
+    renderAppScanTable();
+  }
+
+  function openAppScanModal(candidates: ScannedAppCandidate[], statusMessage = "") {
+    input("app-scan-filter").value = "";
+    input("app-scan-only-main").checked = false;
+    input("app-scan-hide-imported").checked = true;
+    el("app-scan-status").textContent = statusMessage;
+    loadScanCandidates(candidates, false, false);
+    if (!appScanDialog.open) appScanDialog.showModal();
+  }
+
+  input("app-scan-filter").oninput = () => renderAppScanTable();
+  input("app-scan-hide-imported").onchange = () => renderAppScanTable();
+  input("app-scan-only-main").onchange = () => renderAppScanTable();
+  input("app-scan-select-all").onchange = () => {
+    const checked = input("app-scan-select-all").checked;
+    for (const item of filteredAppScanItems()) {
+      if (!item.imported || !checked) item.selected = checked;
     }
-    return added
-      ? `Tìm thấy ${totalFound} ứng dụng trong thư mục · Đã thêm mới ${added} ứng dụng và tự động lưu.`
-      : `Tìm thấy ${totalFound} ứng dụng trong thư mục — tất cả đã có sẵn trong danh sách.`;
+    renderAppScanTable();
+  };
+
+  el("app-scan-close").onclick = () => { if (!appScanBusy) appScanDialog.close(); };
+  el("app-scan-cancel").onclick = () => { if (!appScanBusy) appScanDialog.close(); };
+  appScanDialog.addEventListener("cancel", (e) => {
+    if (appScanBusy) e.preventDefault();
+  });
+
+  el("app-scan-folder").onclick = () => void (async () => {
+    if (appScanBusy) return;
+    setAppScanBusy(true);
+    el("app-scan-status").textContent = "Đang chọn và quét thư mục…";
+    try {
+      const found = await invoke<ScannedAppCandidate[] | null>("scan_app_candidates");
+      if (!found) {
+        el("app-scan-status").textContent = "";
+        return;
+      }
+      loadScanCandidates(found, false, false);
+      el("app-scan-status").textContent = found.length
+        ? `Đã quét được ${found.length} tệp .exe. Tick chọn các ứng dụng bạn muốn thêm.`
+        : "Không tìm thấy tệp .exe nào trong thư mục đã chọn.";
+    } catch (err) {
+      el("app-scan-status").textContent = String(err);
+    } finally {
+      setAppScanBusy(false);
+    }
+  })();
+
+  el("app-scan-browse").onclick = () => void (async () => {
+    if (appScanBusy) return;
+    setAppScanBusy(true);
+    try {
+      const picked = await invoke<ScannedAppCandidate[]>("browse_app_candidates");
+      if (picked.length) {
+        loadScanCandidates(picked, true, true);
+        el("app-scan-status").textContent = `Đã thêm ${picked.length} tệp .exe vào danh sách chọn.`;
+      }
+    } catch (err) {
+      el("app-scan-status").textContent = String(err);
+    } finally {
+      setAppScanBusy(false);
+    }
+  })();
+
+  el("app-scan-detect").onclick = () => void (async () => {
+    if (appScanBusy) return;
+    setAppScanBusy(true);
+    el("app-scan-status").textContent = "Đang quét ứng dụng đã cài trên Windows…";
+    try {
+      const detected = await invoke<ScannedAppCandidate[]>("detect_installed_app_candidates");
+      loadScanCandidates(detected, false, true);
+      el("app-scan-status").textContent = `Đã nạp ${detected.length} ứng dụng phổ biến phát hiện trên máy.`;
+    } catch (err) {
+      el("app-scan-status").textContent = String(err);
+    } finally {
+      setAppScanBusy(false);
+    }
+  })();
+
+  el("app-scan-add").onclick = () => void (async () => {
+    if (appScanBusy) return;
+    const chosen = appScanItems.filter((i) => i.selected);
+    if (!chosen.length) return;
+    setAppScanBusy(true);
+    el("app-scan-status").textContent = "Đang lưu các ứng dụng đã chọn…";
+    try {
+      const existingPaths = existingAppPathsLower();
+      let added = 0;
+      for (const item of chosen) {
+        const pLower = item.path.toLowerCase();
+        if (existingPaths.has(pLower)) continue;
+        let baseName = item.name.trim().slice(0, 80) || inferAppNameFromPath(item.path);
+        let finalName = baseName;
+        let suffix = 2;
+        while (apps[finalName] && apps[finalName].toLowerCase() !== pLower) {
+          const tag = ` (${suffix})`;
+          finalName = `${baseName.slice(0, 80 - tag.length)}${tag}`;
+          suffix += 1;
+        }
+        apps[finalName] = item.path;
+        existingPaths.add(pLower);
+        added += 1;
+      }
+      renderApps();
+      if (added > 0) {
+        await persistAppsToWorkspace();
+      }
+      appScanDialog.close();
+      el("apps-status").textContent = added
+        ? `Đã thêm ${added} ứng dụng đã chọn và lưu vào workspace.`
+        : "Các ứng dụng đã chọn đều đã có sẵn trong workspace.";
+    } catch (err) {
+      el("app-scan-status").textContent = String(err);
+    } finally {
+      setAppScanBusy(false);
+    }
+  })();
+
+  el("scan-apps").onclick = () => void action(async () => {
+    const candidates = await invoke<ScannedAppCandidate[] | null>("scan_app_candidates");
+    if (!candidates) return "";
+    if (!candidates.length) {
+      return "Không tìm thấy tệp .exe nào trong thư mục đã chọn.";
+    }
+    openAppScanModal(
+      candidates,
+      `Tìm thấy ${candidates.length} tệp .exe — hãy tick chọn những ứng dụng bạn muốn thêm.`,
+    );
+    return `Đã mở danh sách ${candidates.length} tệp .exe tìm thấy.`;
   }, "apps-status");
 
   busy();

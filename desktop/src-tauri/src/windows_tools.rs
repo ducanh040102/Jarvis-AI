@@ -29,12 +29,13 @@ use windows::{
         },
         UI::{
             Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP},
-            Shell::ShellExecuteW,
+            Shell::{SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON},
             WindowsAndMessaging::{
-                BringWindowToTop, EnumWindows, GetForegroundWindow, GetSystemMetrics,
-                GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-                SetForegroundWindow, ShowWindow, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-                SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SW_SHOWNORMAL,
+                BringWindowToTop, DestroyIcon, DrawIconEx, EnumWindows, GetForegroundWindow,
+                GetSystemMetrics, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic,
+                IsWindowVisible, SetForegroundWindow, ShowWindow, DI_NORMAL, SM_CXVIRTUALSCREEN,
+                SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
+                SW_SHOWNORMAL,
             },
         },
     },
@@ -535,6 +536,340 @@ pub fn scan_apps_in_folder(folder: &Path) -> Result<BTreeMap<String, String>, St
     }
 
     Ok(found)
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ScannedAppCandidate {
+    pub name: String,
+    pub path: String,
+    pub icon_data_url: Option<String>,
+    pub recommended: bool,
+}
+
+fn candidate_display_name(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("App")
+        .trim();
+    let lower = stem.to_lowercase();
+    match lower.as_str() {
+        "devenv" => "Visual Studio".into(),
+        "7zfm" => "7-Zip".into(),
+        "winword" => "Microsoft Word".into(),
+        "excel" => "Microsoft Excel".into(),
+        "powerpnt" => "Microsoft PowerPoint".into(),
+        "outlook" => "Microsoft Outlook".into(),
+        "obs64" => "OBS Studio".into(),
+        "code" => "VS Code".into(),
+        "wt" => "Windows Terminal".into(),
+        _ => {
+            let mut chars = stem.chars();
+            match chars.next() {
+                Some(first) => {
+                    let titled = first.to_uppercase().collect::<String>() + chars.as_str();
+                    titled.chars().take(80).collect()
+                }
+                None => "App".into(),
+            }
+        }
+    }
+}
+
+fn extract_exe_icon_data_url(exe_path: &Path) -> Option<String> {
+    use windows::Win32::Graphics::Gdi::{
+        CreateDIBSection, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    };
+
+    #[repr(C)]
+    struct GdiplusStartupInput {
+        gdiplus_version: u32,
+        debug_event_callback: usize,
+        suppress_background_thread: i32,
+        suppress_external_codecs: i32,
+    }
+    #[link(name = "gdiplus")]
+    extern "system" {
+        fn GdiplusStartup(
+            token: *mut usize,
+            input: *const GdiplusStartupInput,
+            output: *mut usize,
+        ) -> i32;
+        fn GdiplusShutdown(token: usize);
+        fn GdipCreateBitmapFromScan0(
+            width: i32,
+            height: i32,
+            stride: i32,
+            format: i32,
+            scan0: *mut u8,
+            bitmap: *mut isize,
+        ) -> i32;
+        fn GdipSaveImageToStream(
+            image: isize,
+            stream: *mut std::ffi::c_void,
+            clsid_encoder: *const GUID,
+            encoder_params: usize,
+        ) -> i32;
+        fn GdipDisposeImage(image: isize) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CreateStreamOnHGlobal(
+            hglobal: isize,
+            delete_on_release: i32,
+            ppstm: *mut *mut std::ffi::c_void,
+        ) -> i32;
+        fn GetHGlobalFromStream(
+            pstm: *mut std::ffi::c_void,
+            phglobal: *mut isize,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalLock(hmem: isize) -> *mut u8;
+        fn GlobalUnlock(hmem: isize) -> i32;
+        fn GlobalSize(hmem: isize) -> usize;
+    }
+
+    const ICON_SIZE: i32 = 20;
+    const PIXEL_FORMAT_32BPP_ARGB: i32 = 0x26200A;
+
+    unsafe {
+        let wide_path = HSTRING::from(exe_path.as_os_str());
+        let mut sfi = SHFILEINFOW::default();
+        let res = SHGetFileInfoW(
+            &wide_path,
+            Default::default(),
+            Some(&mut sfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_SMALLICON,
+        );
+        if res == 0 || sfi.hIcon.is_invalid() {
+            return None;
+        }
+
+        struct IconGuard(windows::Win32::UI::WindowsAndMessaging::HICON);
+        impl Drop for IconGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyIcon(self.0);
+                }
+            }
+        }
+        let _icon_guard = IconGuard(sfi.hIcon);
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: ICON_SIZE,
+                biHeight: -ICON_SIZE, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let screen_dc = GetDC(None);
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        let hbm = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+            .ok()?;
+        if hbm.is_invalid() || bits_ptr.is_null() {
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
+        std::ptr::write_bytes(bits_ptr, 0, (ICON_SIZE * ICON_SIZE * 4) as usize);
+        let old = SelectObject(mem_dc, hbm.into());
+        let drawn = DrawIconEx(mem_dc, 0, 0, sfi.hIcon, ICON_SIZE, ICON_SIZE, 0, None, DI_NORMAL)
+            .is_ok();
+        let _ = SelectObject(mem_dc, old);
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+
+        let mut out_url: Option<String> = None;
+        if drawn {
+            let raw_pixels = std::slice::from_raw_parts_mut(
+                bits_ptr as *mut u8,
+                (ICON_SIZE * ICON_SIZE * 4) as usize,
+            );
+            // If icon mask left alpha=0 on opaque pixels (some legacy 24bpp icons), recover non-black alpha
+            let any_alpha = raw_pixels.chunks_exact(4).any(|px| px[3] != 0);
+            if !any_alpha {
+                for px in raw_pixels.chunks_exact_mut(4) {
+                    if px[0] != 0 || px[1] != 0 || px[2] != 0 {
+                        px[3] = 255;
+                    }
+                }
+            }
+
+            let mut token = 0usize;
+            let input = GdiplusStartupInput {
+                gdiplus_version: 1,
+                debug_event_callback: 0,
+                suppress_background_thread: 0,
+                suppress_external_codecs: 0,
+            };
+            if GdiplusStartup(&mut token, &input, std::ptr::null_mut()) == 0 {
+                let mut gp_bmp = 0isize;
+                if GdipCreateBitmapFromScan0(
+                    ICON_SIZE,
+                    ICON_SIZE,
+                    ICON_SIZE * 4,
+                    PIXEL_FORMAT_32BPP_ARGB,
+                    bits_ptr as *mut u8,
+                    &mut gp_bmp,
+                ) == 0
+                    && gp_bmp != 0
+                {
+                    let mut stream: *mut std::ffi::c_void = std::ptr::null_mut();
+                    if CreateStreamOnHGlobal(0, 1, &mut stream) == 0 && !stream.is_null() {
+                        let png_clsid = GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e);
+                        if GdipSaveImageToStream(gp_bmp, stream, &png_clsid, 0) == 0 {
+                            let mut hmem = 0isize;
+                            if GetHGlobalFromStream(stream, &mut hmem) == 0 && hmem != 0 {
+                                let size = GlobalSize(hmem);
+                                let data_ptr = GlobalLock(hmem);
+                                if !data_ptr.is_null() && size > 0 {
+                                    let png_bytes = std::slice::from_raw_parts(data_ptr, size);
+                                    out_url = Some(format!(
+                                        "data:image/png;base64,{}",
+                                        crate::assistant::encode_base64(png_bytes)
+                                    ));
+                                    let _ = GlobalUnlock(hmem);
+                                }
+                            }
+                        }
+                        // Release COM IStream
+                        let vtbl = *(stream as *const *const usize);
+                        let release: extern "system" fn(*mut std::ffi::c_void) -> u32 =
+                            std::mem::transmute(*vtbl.add(2));
+                        release(stream);
+                    }
+                    let _ = GdipDisposeImage(gp_bmp);
+                }
+                GdiplusShutdown(token);
+            }
+        }
+        let _ = DeleteObject(hbm.into());
+        out_url
+    }
+}
+
+pub fn build_app_candidate(path: &Path, custom_name: Option<&str>) -> Option<ScannedAppCandidate> {
+    if !path.is_file()
+        || !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return None;
+    }
+    let clean_path = path
+        .to_string_lossy()
+        .strip_prefix(r"\\?\")
+        .map(str::to_owned)
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let name = custom_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(80).collect())
+        .unwrap_or_else(|| candidate_display_name(path));
+    let recommended = !is_ignored_app_entry(&name, path);
+    let icon_data_url = extract_exe_icon_data_url(path);
+    Some(ScannedAppCandidate {
+        name,
+        path: clean_path,
+        icon_data_url,
+        recommended,
+    })
+}
+
+pub fn scan_app_candidates(folder: &Path) -> Result<Vec<ScannedAppCandidate>, String> {
+    let root = folder
+        .canonicalize()
+        .map_err(|_| "Không mở được thư mục đã chọn.".to_owned())?;
+    if !root.is_dir() {
+        return Err("Đường dẫn đã chọn không phải là thư mục.".into());
+    }
+
+    let mut out = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
+    let mut stack = vec![(root, 0usize)];
+    const MAX_DEPTH: usize = 5;
+    const MAX_RESULTS: usize = 500;
+
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if out.len() >= MAX_RESULTS {
+                break;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                if depth < MAX_DEPTH {
+                    let skip = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|d| {
+                            matches!(
+                                d.to_lowercase().as_str(),
+                                "node_modules"
+                                    | ".git"
+                                    | ".venv"
+                                    | "venv"
+                                    | "__pycache__"
+                                    | "$recycle.bin"
+                                    | "system volume information"
+                                    | "windows"
+                                    | "locales"
+                            )
+                        });
+                    if !skip {
+                        stack.push((path, depth + 1));
+                    }
+                }
+                continue;
+            }
+            if !meta.is_file()
+                || !path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            {
+                continue;
+            }
+            let raw_str = path.to_string_lossy().into_owned();
+            let clean_str = raw_str.strip_prefix(r"\\?\").unwrap_or(&raw_str).to_owned();
+            let key_path = clean_str.to_lowercase();
+            if !seen_paths.insert(key_path) {
+                continue;
+            }
+            if let Some(cand) = build_app_candidate(&path, None) {
+                out.push(cand);
+            }
+        }
+    }
+
+    out.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.path.to_lowercase().cmp(&b.path.to_lowercase()))
+    });
+    Ok(out)
+}
+
+pub fn discover_app_candidates() -> Vec<ScannedAppCandidate> {
+    discover_installed_apps()
+        .into_iter()
+        .filter_map(|(name, path)| build_app_candidate(Path::new(&path), Some(&name)))
+        .collect()
 }
 
 fn processes() -> System {

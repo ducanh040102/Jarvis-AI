@@ -34,7 +34,32 @@ $cargoRaw = [System.IO.File]::ReadAllText($cargoPath)
 $cargoUpdated = [regex]::Replace($cargoRaw, '(?m)^version\s*=\s*"[^"]+"', "version = `"$clean`"", 1)
 Write-Utf8NoBom $cargoPath $cargoUpdated
 
-# 4. pyproject.toml (optional sync if present)
+# 4. desktop/src-tauri/Cargo.lock (keep --locked valid)
+$cargoLockPath = Join-Path $repoRoot 'desktop\src-tauri\Cargo.lock'
+if (Test-Path $cargoLockPath) {
+    $lockRaw = [System.IO.File]::ReadAllText($cargoLockPath)
+    $lockUpdated = [regex]::Replace(
+        $lockRaw,
+        '(?ms)(name\s*=\s*"jarvis-desktop"\r?\nversion\s*=\s*")[^"]+(")',
+        "`${1}$clean`${2}",
+        1
+    )
+    Write-Utf8NoBom $cargoLockPath $lockUpdated
+}
+
+# 5. desktop/package-lock.json (root package version)
+$pkgLockPath = Join-Path $repoRoot 'desktop\package-lock.json'
+if (Test-Path $pkgLockPath) {
+    $pkgLockRaw = [System.IO.File]::ReadAllText($pkgLockPath)
+    $pkgLockUpdated = [regex]::Replace(
+        $pkgLockRaw,
+        '(?ms)("name"\s*:\s*"jarvis-desktop",\r?\n\s*"version"\s*:\s*")[^"]+(")',
+        "`${1}$clean`${2}"
+    )
+    Write-Utf8NoBom $pkgLockPath $pkgLockUpdated
+}
+
+# 6. pyproject.toml (optional sync if present)
 $pyPath = Join-Path $repoRoot 'pyproject.toml'
 if (Test-Path $pyPath) {
     $pyRaw = [System.IO.File]::ReadAllText($pyPath)
@@ -44,12 +69,14 @@ if (Test-Path $pyPath) {
 
 Write-Host "Đã đồng bộ phiên bản Jarvis sang v$clean tại:" -ForegroundColor Green
 Write-Host "  - desktop/package.json"
+Write-Host "  - desktop/package-lock.json"
 Write-Host "  - desktop/src-tauri/tauri.conf.json"
 Write-Host "  - desktop/src-tauri/Cargo.toml"
+Write-Host "  - desktop/src-tauri/Cargo.lock"
 if (Test-Path $pyPath) { Write-Host "  - pyproject.toml" }
 Write-Host ""
 Write-Host "Bước tiếp theo để phát hành GitHub Release:" -ForegroundColor Cyan
-Write-Host "  git add desktop/package.json desktop/src-tauri/tauri.conf.json desktop/src-tauri/Cargo.toml pyproject.toml"
+Write-Host "  git add desktop/package.json desktop/package-lock.json desktop/src-tauri/tauri.conf.json desktop/src-tauri/Cargo.toml desktop/src-tauri/Cargo.lock pyproject.toml"
 Write-Host "  git commit -m `"chore(release): v$clean`""
 Write-Host "  git tag v$clean"
 Write-Host "  git push origin HEAD --tags"
