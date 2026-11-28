@@ -8,6 +8,7 @@ mod diagnostics;
 mod local;
 mod mcp;
 mod overlay;
+mod pricing;
 mod sessions;
 mod updater;
 mod voice;
@@ -171,6 +172,7 @@ struct AppState {
     profile: Mutex<Profile>,
     workspaces: Mutex<Workspaces>,
     usage: Mutex<assistant::UsageStore>,
+    pricing: Mutex<pricing::PricingStore>,
     memory: Mutex<assistant::MemoryStore>,
     timers: Arc<assistant::TimerManager>,
     mcp: Arc<mcp::McpManager>,
@@ -301,9 +303,11 @@ fn snapshot(app: &AppHandle, state: &AppState) -> Snapshot {
         .unwrap_or((workspaces::DEFAULT_ID, 1));
     let profile = state.profile.lock().unwrap();
     let memories = state.memory.lock().unwrap().items.clone();
+    let pricing = state.pricing.lock().unwrap();
     let usage = state.usage.lock().unwrap().summary(
         ws_id,
         session_id,
+        &pricing,
         profile.settings.input_price_per_m,
         profile.settings.output_price_per_m,
     );
@@ -2682,6 +2686,68 @@ async fn execute_chat_turn_body(
     events: Option<&Channel<ChatEvent>>,
     voice_origin: bool,
 ) -> Outcome<String> {
+    let turn_started = std::time::Instant::now();
+    let mut active_model = cloud
+        .as_ref()
+        .map(|p| p.model.clone())
+        .unwrap_or_else(|| settings.local_model.clone());
+    let mut turn_usage = assistant::TurnUsage::default();
+    let res = execute_chat_turn_inner(
+        app,
+        state,
+        workspace_id,
+        session_id,
+        prompt,
+        document,
+        history,
+        destination,
+        settings,
+        cloud,
+        config,
+        cloud_tts,
+        events,
+        voice_origin,
+        &mut active_model,
+        &mut turn_usage,
+    )
+    .await;
+    let duration_ms = turn_started.elapsed().as_millis() as u64;
+    let status = match &res {
+        Ok(_) => "success",
+        Err(_) if state.cancel_turn.load(Ordering::SeqCst) => "canceled",
+        Err(_) => "failed",
+    };
+    state.usage.lock().unwrap().record_outcome(
+        &state.root,
+        workspace_id,
+        session_id,
+        &active_model,
+        &turn_usage,
+        duration_ms,
+        status,
+    );
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_chat_turn_inner(
+    app: &AppHandle,
+    state: &AppState,
+    workspace_id: u32,
+    session_id: u32,
+    prompt: String,
+    document: Option<String>,
+    history: Vec<Value>,
+    destination: Destination,
+    settings: Settings,
+    cloud: Option<Provider>,
+    config: Config,
+    cloud_tts: Option<voice::CloudTtsConfig>,
+    events: Option<&Channel<ChatEvent>>,
+    voice_origin: bool,
+    active_model: &mut String,
+    turn_usage: &mut assistant::TurnUsage,
+) -> Outcome<String> {
 
     let speak_mode = if !config.speak_replies.is_empty() {
         config.speak_replies.as_str()
@@ -2805,7 +2871,7 @@ async fn execute_chat_turn_body(
             effective_preset,
             &settings.user_title,
             &settings.persona_note,
-            &time_ctx,
+            "",
             &memory_block,
         )
     );
@@ -2815,17 +2881,17 @@ async fn execute_chat_turn_body(
     let user_message = json!({"role": "user", "content": prompt.trim()});
     let user_index = messages.len();
     messages.push(match document {
-        Some(document) => json!({"role": "user", "content": format!("{}\n\nTài liệu đính kèm:\n{document}", prompt.trim())}),
-        None => user_message.clone(),
+        Some(document) => json!({"role": "user", "content": format!("[Thời gian hiện tại: {time_ctx}]\n\n{}\n\nTài liệu đính kèm:\n{document}", prompt.trim())}),
+        None => json!({"role": "user", "content": format!("[Thời gian hiện tại: {time_ctx}]\n\n{}", prompt.trim())}),
     });
     let mut tools = schemas(&settings, &config);
     tools.extend(state.mcp.workspace_tool_schemas(&config.mcp_servers));
 
     let mut emitted = false;
     let mut transient_vision: Vec<Value> = Vec::new();
-    let mut turn_usage = assistant::TurnUsage::default();
     let mut turn_steps: Vec<ToolStepPayload> = Vec::new();
     let mut tool_counter = 0usize;
+    *active_model = provider.model.clone();
 
     let emit_tool_step = |payload: &ToolStepPayload| {
         if let Some(ch) = events {
@@ -2924,6 +2990,7 @@ async fn execute_chat_turn_body(
                     }
                 };
                 let label = format!("{} · dự phòng", provider.model);
+                *active_model = label.clone();
                 if let Some(ch) = events {
                     let _ = ch.send(ChatEvent::Provider(label.clone()));
                 } else {
@@ -2959,6 +3026,9 @@ async fn execute_chat_turn_body(
         turn_usage.prompt_tokens += step_usage.prompt_tokens;
         turn_usage.completion_tokens += step_usage.completion_tokens;
         turn_usage.total_tokens += step_usage.total_tokens;
+        turn_usage.cache_read_tokens += step_usage.cache_read_tokens;
+        turn_usage.cache_write_tokens += step_usage.cache_write_tokens;
+        turn_usage.reasoning_tokens += step_usage.reasoning_tokens;
 
         let calls = assistant["tool_calls"].as_array().cloned();
         let step_text = assistant["content"].as_str().unwrap_or_default().to_owned();
@@ -3122,13 +3192,6 @@ async fn execute_chat_turn_body(
                 }
             }
 
-            state.usage.lock().unwrap().record(
-                &state.root,
-                workspace_id,
-                session_id,
-                &provider.model,
-                &turn_usage,
-            );
             let status_label = if turn_usage.total_tokens > 0 {
                 format!("{} · {} token", provider.model, turn_usage.total_tokens)
             } else {
@@ -3431,12 +3494,94 @@ fn get_usage_summary(
     session_id: u32,
 ) -> assistant::UsageSummary {
     let profile = state.profile.lock().unwrap();
+    let pricing = state.pricing.lock().unwrap();
     state.usage.lock().unwrap().summary(
         workspace_id,
         session_id,
+        &pricing,
         profile.settings.input_price_per_m,
         profile.settings.output_price_per_m,
     )
+}
+
+#[tauri::command]
+fn get_usage_analytics(
+    state: State<AppState>,
+    time_range: String,
+    model: Option<String>,
+    workspace_id: Option<u32>,
+    status: Option<String>,
+) -> assistant::UsageAnalytics {
+    let profile = state.profile.lock().unwrap();
+    let pricing = state.pricing.lock().unwrap();
+    state.usage.lock().unwrap().analytics(
+        &pricing,
+        &time_range,
+        model.as_deref(),
+        workspace_id,
+        status.as_deref(),
+        profile.settings.input_price_per_m,
+        profile.settings.output_price_per_m,
+    )
+}
+
+#[tauri::command]
+async fn sync_model_pricing(state: State<'_, AppState>, source: String) -> Outcome<Value> {
+    let (used_source, catalog) = pricing::fetch_catalog(&state.client, &source).await?;
+    let count = catalog.len();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    {
+        let mut store = state.pricing.lock().unwrap();
+        store.catalog = catalog;
+        store.catalog_source = used_source.clone();
+        store.updated_at = now;
+        store.save(&state.root)?;
+    }
+    Ok(json!({
+        "source": used_source,
+        "count": count,
+        "updated_at": now,
+    }))
+}
+
+#[tauri::command]
+fn set_model_price_override(
+    state: State<AppState>,
+    model: String,
+    input_per_m: f64,
+    output_per_m: f64,
+    cache_read_per_m: f64,
+    cache_write_per_m: f64,
+) -> Outcome<()> {
+    state.pricing.lock().unwrap().set_override(
+        &state.root,
+        &model,
+        pricing::ModelPrice {
+            input_per_m,
+            output_per_m,
+            cache_read_per_m,
+            cache_write_per_m,
+            source: "override".into(),
+        },
+    )
+}
+
+#[tauri::command]
+fn clear_model_price_override(state: State<AppState>, model: String) -> Outcome<()> {
+    state
+        .pricing
+        .lock()
+        .unwrap()
+        .clear_override(&state.root, &model)?;
+    Ok(())
+}
+
+#[tauri::command]
+fn clear_usage_history(state: State<AppState>) -> Outcome<usize> {
+    state.usage.lock().unwrap().clear(&state.root)
 }
 
 #[tauri::command]
@@ -4432,6 +4577,11 @@ fn main() {
             set_persona_preset,
             edit_memory,
             get_usage_summary,
+            get_usage_analytics,
+            sync_model_pricing,
+            set_model_price_override,
+            clear_model_price_override,
+            clear_usage_history,
             edit_workspace_resource,
             pick_document,
             export_audit,
@@ -4516,11 +4666,13 @@ fn main() {
                 }
             }
             let loaded_usage = assistant::UsageStore::load(&root);
+            let loaded_pricing = pricing::PricingStore::load(&root);
             let loaded_memory = assistant::MemoryStore::load(&root);
             app.manage(AppState {
                 profile: Mutex::new(loaded_profile),
                 workspaces: Mutex::new(loaded_workspaces),
                 usage: Mutex::new(loaded_usage),
+                pricing: Mutex::new(loaded_pricing),
                 memory: Mutex::new(loaded_memory),
                 timers: Arc::new(assistant::TimerManager::default()),
                 mcp: Arc::new(mcp::McpManager::default()),
@@ -5228,7 +5380,7 @@ mod tests {
         assert_eq!(done["completed"]["done"], true);
 
         let mut usage = assistant::UsageStore::load(root);
-        usage.record(
+        usage.record_outcome(
             root,
             1,
             1,
@@ -5237,11 +5389,60 @@ mod tests {
                 prompt_tokens: 1_000,
                 completion_tokens: 500,
                 total_tokens: 1_500,
+                cache_read_tokens: 400,
+                cache_write_tokens: 100,
+                reasoning_tokens: 50,
             },
+            2_000,
+            "success",
         );
-        let summary = assistant::UsageStore::load(root).summary(1, 1, 2.0, 8.0);
+        usage.record_outcome(
+            root,
+            1,
+            1,
+            "cc/claude-sonnet-4-5",
+            &assistant::TurnUsage::default(),
+            500,
+            "failed",
+        );
+        usage.record_outcome(
+            root,
+            1,
+            1,
+            "cc/claude-sonnet-4-5",
+            &assistant::TurnUsage::default(),
+            300,
+            "canceled",
+        );
+        let pricing_store = pricing::PricingStore::default();
+        let summary = assistant::UsageStore::load(root).summary(1, 1, &pricing_store, 2.0, 8.0);
         assert_eq!(summary.total_tokens, 1_500);
-        assert!((summary.estimated_cost_usd.unwrap() - 0.006).abs() < 1e-6);
+        // cx/gpt-6-luna builtin: input=0.40, output=1.60, cache_read=0.04, cache_write=0.40
+        let expected_cost =
+            (600.0 / 1e6) * 0.40 + (400.0 / 1e6) * 0.04 + (100.0 / 1e6) * 0.40 + (500.0 / 1e6) * 1.60;
+        assert!((summary.estimated_cost_usd.unwrap() - expected_cost).abs() < 1e-9);
+
+        let analytics = assistant::UsageStore::load(root).analytics(
+            &pricing_store,
+            "all",
+            None,
+            None,
+            None,
+            2.0,
+            8.0,
+        );
+        assert_eq!(analytics.total_requests, 3);
+        assert_eq!(analytics.success_count, 1);
+        assert_eq!(analytics.failed_count, 1);
+        assert_eq!(analytics.canceled_count, 1);
+        assert!((analytics.success_rate - (100.0 / 3.0)).abs() < 1e-6);
+        assert_eq!(analytics.uncached_input_tokens, 600);
+        assert_eq!(analytics.cache_read_tokens, 400);
+        assert_eq!(analytics.cache_write_tokens, 100);
+        assert_eq!(analytics.output_tokens, 500);
+        assert_eq!(analytics.reasoning_tokens, 50);
+        assert!(analytics.tps > 0.0);
+        assert_eq!(analytics.trend_days.len(), 1);
     }
 
     #[test]

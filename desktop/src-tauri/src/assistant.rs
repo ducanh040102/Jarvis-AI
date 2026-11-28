@@ -2,6 +2,7 @@ use crate::{chat::Outcome, read_json, write_json};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     fs,
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
@@ -39,7 +40,11 @@ use windows::{
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CF_UNICODETEXT: u32 = 13;
 
-// ── Usage & Cost Tracking (Mốc 4) ────────────────────────────────────────────
+// ── Usage & Cost Tracking (Mốc 4+) ───────────────────────────────────────────
+
+fn default_usage_status() -> String {
+    "success".to_owned()
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -47,9 +52,13 @@ pub struct TurnUsage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub reasoning_tokens: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UsageEntry {
     pub time: u64,
     pub workspace_id: u32,
@@ -58,6 +67,31 @@ pub struct UsageEntry {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub duration_ms: u64,
+    #[serde(default = "default_usage_status")]
+    pub status: String,
+}
+
+impl Default for UsageEntry {
+    fn default() -> Self {
+        Self {
+            time: 0,
+            workspace_id: 1,
+            session_id: 1,
+            model: String::new(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            total_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            duration_ms: 0,
+            status: default_usage_status(),
+        }
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -76,12 +110,92 @@ pub struct UsageSummary {
     pub model_totals: Vec<Value>,
 }
 
+#[derive(Serialize)]
+pub struct DailyTrendPoint {
+    pub day: String,
+    pub total_tokens: u64,
+    pub by_model: BTreeMap<String, u64>,
+}
+
+#[derive(Serialize)]
+pub struct ModelBreakdownRow {
+    pub model: String,
+    pub requests: u64,
+    pub success_count: u64,
+    pub failed_count: u64,
+    pub canceled_count: u64,
+    pub uncached_input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub total_tokens: u64,
+    pub avg_latency_secs: f64,
+    pub tps: f64,
+    pub estimated_cost_usd: f64,
+    pub price: Option<crate::pricing::ModelPrice>,
+}
+
+#[derive(Serialize)]
+pub struct UsageAnalytics {
+    pub stored_records: usize,
+    pub filtered_records: usize,
+    pub available_models: Vec<String>,
+    pub total_requests: u64,
+    pub success_count: u64,
+    pub failed_count: u64,
+    pub canceled_count: u64,
+    pub success_rate: f64,
+    pub tps: f64,
+    pub rpm: f64,
+    pub avg_latency_secs: f64,
+    pub total_tokens: u64,
+    pub total_input_tokens: u64,
+    pub uncached_input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub cache_hit_rate: f64,
+    pub estimated_cost_usd: f64,
+    pub priced_requests: u64,
+    pub unpriced_requests: u64,
+    pub catalog_source: String,
+    pub catalog_count: usize,
+    pub catalog_updated_at: u64,
+    pub trend_models: Vec<String>,
+    pub trend_days: Vec<DailyTrendPoint>,
+    pub models: Vec<ModelBreakdownRow>,
+}
+
+fn format_local_mm_dd(unix_secs: u64) -> (u64, String) {
+    // Shift by +7h for Vietnam local day boundary
+    let local_secs = unix_secs.saturating_add(7 * 3600);
+    let days = (local_secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (local_secs / 86_400, format!("{m}/{d:02}"))
+}
+
 impl UsageStore {
     pub fn load(root: &Path) -> Self {
         read_json(&root.join("usage.json"))
             .ok()
             .flatten()
             .unwrap_or_default()
+    }
+
+    pub fn clear(&mut self, root: &Path) -> Outcome<usize> {
+        let count = self.entries.len();
+        self.entries.clear();
+        write_json(&root.join("usage.json"), self)?;
+        Ok(count)
     }
 
     pub fn record(
@@ -92,13 +206,35 @@ impl UsageStore {
         model: &str,
         usage: &TurnUsage,
     ) {
-        if usage.total_tokens == 0 && usage.prompt_tokens == 0 && usage.completion_tokens == 0 {
+        self.record_outcome(root, workspace_id, session_id, model, usage, 0, "success");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_outcome(
+        &mut self,
+        root: &Path,
+        workspace_id: u32,
+        session_id: u32,
+        model: &str,
+        usage: &TurnUsage,
+        duration_ms: u64,
+        status: &str,
+    ) {
+        let norm_status = match status {
+            "failed" | "canceled" => status,
+            _ => "success",
+        };
+        if norm_status == "success"
+            && usage.total_tokens == 0
+            && usage.prompt_tokens == 0
+            && usage.completion_tokens == 0
+        {
             return;
         }
         let total = if usage.total_tokens > 0 {
             usage.total_tokens
         } else {
-            usage.prompt_tokens + usage.completion_tokens
+            usage.prompt_tokens + usage.completion_tokens + usage.cache_write_tokens
         };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -112,9 +248,14 @@ impl UsageStore {
             prompt_tokens: usage.prompt_tokens,
             completion_tokens: usage.completion_tokens,
             total_tokens: total,
+            cache_read_tokens: usage.cache_read_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+            reasoning_tokens: usage.reasoning_tokens,
+            duration_ms,
+            status: norm_status.to_owned(),
         });
-        if self.entries.len() > 2_000 {
-            let drop_count = self.entries.len() - 2_000;
+        if self.entries.len() > 10_000 {
+            let drop_count = self.entries.len() - 10_000;
             self.entries.drain(..drop_count);
         }
         let _ = write_json(&root.join("usage.json"), self);
@@ -124,6 +265,7 @@ impl UsageStore {
         &self,
         workspace_id: u32,
         session_id: u32,
+        pricing: &crate::pricing::PricingStore,
         input_price_per_m: f64,
         output_price_per_m: f64,
     ) -> UsageSummary {
@@ -148,22 +290,24 @@ impl UsageStore {
             .sum();
         let total_tokens = self.entries.iter().map(|e| e.total_tokens).sum();
 
-        let mut prompt_sum = 0u64;
-        let mut comp_sum = 0u64;
+        let mut total_cost = 0.0f64;
+        let mut any_priced = false;
         let mut by_model = std::collections::BTreeMap::<String, u64>::new();
         for e in &self.entries {
-            prompt_sum += e.prompt_tokens;
-            comp_sum += e.completion_tokens;
             *by_model.entry(e.model.clone()).or_default() += e.total_tokens;
+            if let Some(price) = pricing.resolve_price(&e.model, input_price_per_m, output_price_per_m)
+            {
+                any_priced = true;
+                total_cost += crate::pricing::compute_entry_cost(
+                    &price,
+                    e.prompt_tokens,
+                    e.completion_tokens,
+                    e.cache_read_tokens,
+                    e.cache_write_tokens,
+                );
+            }
         }
-        let estimated_cost_usd = if input_price_per_m > 0.0 || output_price_per_m > 0.0 {
-            Some(
-                (prompt_sum as f64 / 1_000_000.0) * input_price_per_m
-                    + (comp_sum as f64 / 1_000_000.0) * output_price_per_m,
-            )
-        } else {
-            None
-        };
+        let estimated_cost_usd = any_priced.then_some(total_cost);
         let model_totals = by_model
             .into_iter()
             .map(|(m, tokens)| json!({"model": m, "tokens": tokens}))
@@ -176,6 +320,317 @@ impl UsageStore {
             total_tokens,
             estimated_cost_usd,
             model_totals,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn analytics(
+        &self,
+        pricing: &crate::pricing::PricingStore,
+        time_range: &str,
+        model_filter: Option<&str>,
+        workspace_filter: Option<u32>,
+        status_filter: Option<&str>,
+        fallback_in: f64,
+        fallback_out: f64,
+    ) -> UsageAnalytics {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let min_time = match time_range {
+            "today" => {
+                let (today_idx, _) = format_local_mm_dd(now);
+                today_idx.saturating_mul(86_400).saturating_sub(7 * 3600)
+            }
+            "7d" => now.saturating_sub(7 * 86_400),
+            "30d" => now.saturating_sub(30 * 86_400),
+            _ => 0,
+        };
+        let model_q = model_filter.map(str::trim).filter(|s| !s.is_empty());
+        let status_q = status_filter.map(str::trim).filter(|s| !s.is_empty());
+
+        let mut available_set = std::collections::BTreeSet::<String>::new();
+        for e in &self.entries {
+            if !e.model.trim().is_empty() {
+                available_set.insert(e.model.clone());
+            }
+        }
+
+        let mut filtered: Vec<&UsageEntry> = Vec::new();
+        for e in &self.entries {
+            if e.time < min_time {
+                continue;
+            }
+            if let Some(mq) = model_q {
+                if !e.model.eq_ignore_ascii_case(mq) {
+                    continue;
+                }
+            }
+            if let Some(ws) = workspace_filter {
+                if e.workspace_id != ws {
+                    continue;
+                }
+            }
+            if let Some(sq) = status_q {
+                if !e.status.eq_ignore_ascii_case(sq) {
+                    continue;
+                }
+            }
+            filtered.push(e);
+        }
+
+        let mut success_count = 0u64;
+        let mut failed_count = 0u64;
+        let mut canceled_count = 0u64;
+        let mut total_tokens = 0u64;
+        let mut uncached_input_tokens = 0u64;
+        let mut cache_read_tokens = 0u64;
+        let mut cache_write_tokens = 0u64;
+        let mut output_tokens = 0u64;
+        let mut reasoning_tokens = 0u64;
+        let mut total_duration_ms = 0u64;
+        let mut timed_requests = 0u64;
+        let mut estimated_cost_usd = 0.0f64;
+        let mut priced_requests = 0u64;
+        let mut unpriced_requests = 0u64;
+        let mut min_ts = u64::MAX;
+        let mut max_ts = 0u64;
+
+        struct ModelAcc {
+            requests: u64,
+            success_count: u64,
+            failed_count: u64,
+            canceled_count: u64,
+            uncached_input_tokens: u64,
+            cache_read_tokens: u64,
+            cache_write_tokens: u64,
+            output_tokens: u64,
+            reasoning_tokens: u64,
+            total_tokens: u64,
+            duration_ms: u64,
+            timed_requests: u64,
+            cost_usd: f64,
+            price: Option<crate::pricing::ModelPrice>,
+        }
+        let mut model_map = BTreeMap::<String, ModelAcc>::new();
+        let mut day_map = BTreeMap::<u64, (String, BTreeMap<String, u64>, u64)>::new();
+
+        for e in &filtered {
+            min_ts = min_ts.min(e.time);
+            max_ts = max_ts.max(e.time);
+            match e.status.as_str() {
+                "failed" => failed_count += 1,
+                "canceled" => canceled_count += 1,
+                _ => success_count += 1,
+            }
+            let uncached = if e.cache_read_tokens > e.prompt_tokens {
+                e.prompt_tokens
+            } else {
+                e.prompt_tokens - e.cache_read_tokens
+            };
+            let row_total = if e.total_tokens > 0 {
+                e.total_tokens
+            } else {
+                uncached + e.cache_read_tokens + e.cache_write_tokens + e.completion_tokens
+            };
+            total_tokens += row_total;
+            uncached_input_tokens += uncached;
+            cache_read_tokens += e.cache_read_tokens;
+            cache_write_tokens += e.cache_write_tokens;
+            output_tokens += e.completion_tokens;
+            reasoning_tokens += e.reasoning_tokens;
+            if e.duration_ms > 0 {
+                total_duration_ms += e.duration_ms;
+                timed_requests += 1;
+            }
+
+            let price = pricing.resolve_price(&e.model, fallback_in, fallback_out);
+            let entry_cost = match &price {
+                Some(p) => {
+                    priced_requests += 1;
+                    crate::pricing::compute_entry_cost(
+                        p,
+                        e.prompt_tokens,
+                        e.completion_tokens,
+                        e.cache_read_tokens,
+                        e.cache_write_tokens,
+                    )
+                }
+                None => {
+                    unpriced_requests += 1;
+                    0.0
+                }
+            };
+            estimated_cost_usd += entry_cost;
+
+            let mkey = if e.model.trim().is_empty() {
+                "(chưa rõ)".to_owned()
+            } else {
+                e.model.clone()
+            };
+            let acc = model_map.entry(mkey.clone()).or_insert_with(|| ModelAcc {
+                requests: 0,
+                success_count: 0,
+                failed_count: 0,
+                canceled_count: 0,
+                uncached_input_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                output_tokens: 0,
+                reasoning_tokens: 0,
+                total_tokens: 0,
+                duration_ms: 0,
+                timed_requests: 0,
+                cost_usd: 0.0,
+                price: price.clone(),
+            });
+            acc.requests += 1;
+            match e.status.as_str() {
+                "failed" => acc.failed_count += 1,
+                "canceled" => acc.canceled_count += 1,
+                _ => acc.success_count += 1,
+            }
+            acc.uncached_input_tokens += uncached;
+            acc.cache_read_tokens += e.cache_read_tokens;
+            acc.cache_write_tokens += e.cache_write_tokens;
+            acc.output_tokens += e.completion_tokens;
+            acc.reasoning_tokens += e.reasoning_tokens;
+            acc.total_tokens += row_total;
+            if e.duration_ms > 0 {
+                acc.duration_ms += e.duration_ms;
+                acc.timed_requests += 1;
+            }
+            acc.cost_usd += entry_cost;
+
+            let (day_idx, day_label) = format_local_mm_dd(e.time);
+            let d_entry = day_map
+                .entry(day_idx)
+                .or_insert_with(|| (day_label, BTreeMap::new(), 0));
+            *d_entry.1.entry(mkey).or_default() += row_total;
+            d_entry.2 += row_total;
+        }
+
+        let total_requests = filtered.len() as u64;
+        let success_rate = if total_requests > 0 {
+            (success_count as f64 / total_requests as f64) * 100.0
+        } else {
+            0.0
+        };
+        let total_input_tokens = uncached_input_tokens + cache_read_tokens + cache_write_tokens;
+        let cache_hit_rate = if total_input_tokens > 0 {
+            (cache_read_tokens as f64 / total_input_tokens as f64) * 100.0
+        } else {
+            0.0
+        };
+        let avg_latency_secs = if timed_requests > 0 {
+            (total_duration_ms as f64 / timed_requests as f64) / 1000.0
+        } else {
+            0.0
+        };
+        let tps = if total_duration_ms > 0 && output_tokens > 0 {
+            output_tokens as f64 / (total_duration_ms as f64 / 1000.0)
+        } else {
+            0.0
+        };
+        let rpm = if total_requests > 1 && max_ts > min_ts {
+            let span_mins = ((max_ts - min_ts) as f64 / 60.0).max(1.0);
+            total_requests as f64 / span_mins
+        } else if total_requests > 0 {
+            total_requests as f64
+        } else {
+            0.0
+        };
+
+        let mut models: Vec<ModelBreakdownRow> = model_map
+            .into_iter()
+            .map(|(model, a)| ModelBreakdownRow {
+                model,
+                requests: a.requests,
+                success_count: a.success_count,
+                failed_count: a.failed_count,
+                canceled_count: a.canceled_count,
+                uncached_input_tokens: a.uncached_input_tokens,
+                cache_read_tokens: a.cache_read_tokens,
+                cache_write_tokens: a.cache_write_tokens,
+                output_tokens: a.output_tokens,
+                reasoning_tokens: a.reasoning_tokens,
+                total_tokens: a.total_tokens,
+                avg_latency_secs: if a.timed_requests > 0 {
+                    (a.duration_ms as f64 / a.timed_requests as f64) / 1000.0
+                } else {
+                    0.0
+                },
+                tps: if a.duration_ms > 0 && a.output_tokens > 0 {
+                    a.output_tokens as f64 / (a.duration_ms as f64 / 1000.0)
+                } else {
+                    0.0
+                },
+                estimated_cost_usd: a.cost_usd,
+                price: a.price,
+            })
+            .collect();
+        models.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens).then(b.requests.cmp(&a.requests)));
+
+        let mut trend_models: Vec<String> = models.iter().take(6).map(|m| m.model.clone()).collect();
+        let has_other = models.len() > 6;
+        if has_other {
+            trend_models.push("Other".into());
+        }
+        let top_set: std::collections::BTreeSet<&str> =
+            models.iter().take(6).map(|m| m.model.as_str()).collect();
+
+        let all_days: Vec<(u64, (String, BTreeMap<String, u64>, u64))> = day_map.into_iter().collect();
+        let start_idx = all_days.len().saturating_sub(30);
+        let trend_days = all_days[start_idx..]
+            .iter()
+            .map(|(_, (day, raw_map, day_total))| {
+                let mut by_model = BTreeMap::new();
+                for (m, &toks) in raw_map {
+                    let bucket = if top_set.contains(m.as_str()) {
+                        m.clone()
+                    } else {
+                        "Other".to_owned()
+                    };
+                    *by_model.entry(bucket).or_default() += toks;
+                }
+                DailyTrendPoint {
+                    day: day.clone(),
+                    total_tokens: *day_total,
+                    by_model,
+                }
+            })
+            .collect();
+
+        UsageAnalytics {
+            stored_records: self.entries.len(),
+            filtered_records: filtered.len(),
+            available_models: available_set.into_iter().collect(),
+            total_requests,
+            success_count,
+            failed_count,
+            canceled_count,
+            success_rate,
+            tps,
+            rpm,
+            avg_latency_secs,
+            total_tokens,
+            total_input_tokens,
+            uncached_input_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            output_tokens,
+            reasoning_tokens,
+            cache_hit_rate,
+            estimated_cost_usd,
+            priced_requests,
+            unpriced_requests,
+            catalog_source: pricing.catalog_source.clone(),
+            catalog_count: pricing.catalog.len(),
+            catalog_updated_at: pricing.updated_at,
+            trend_models,
+            trend_days,
+            models,
         }
     }
 }

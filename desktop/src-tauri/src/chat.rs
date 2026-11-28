@@ -189,6 +189,65 @@ pub async fn race_cancel<T, F: std::future::Future<Output = T>>(
     }
 }
 
+fn attach_cache_control_to_message(msg: &mut Value) -> bool {
+    let Some(content) = msg.get_mut("content") else {
+        return false;
+    };
+    match content {
+        Value::String(text) => {
+            if text.is_empty() {
+                return false;
+            }
+            let owned = text.clone();
+            *content = json!([{
+                "type": "text",
+                "text": owned,
+                "cache_control": { "type": "ephemeral" }
+            }]);
+            true
+        }
+        Value::Array(parts) => {
+            if let Some(last) = parts.last_mut().and_then(Value::as_object_mut) {
+                last.insert("cache_control".into(), json!({"type": "ephemeral"}));
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+pub fn apply_prompt_cache_control(
+    model: &str,
+    messages: &[Value],
+    tools: &[Value],
+) -> (Vec<Value>, Vec<Value>) {
+    let mut out_msgs = messages.to_vec();
+    let mut out_tools = tools.to_vec();
+    if !model.to_ascii_lowercase().contains("claude") {
+        return (out_msgs, out_tools);
+    }
+    // Breakpoint 1: last tool definition (caches entire tools block)
+    if let Some(last_tool) = out_tools.last_mut().and_then(Value::as_object_mut) {
+        last_tool.insert("cache_control".into(), json!({"type": "ephemeral"}));
+    }
+    // Breakpoint 2: system prompt (immutable across turns)
+    if let Some(first) = out_msgs.first_mut() {
+        if first["role"].as_str() == Some("system") {
+            let _ = attach_cache_control_to_message(first);
+        }
+    }
+    // Breakpoint 3: latest history message before the current turn
+    if out_msgs.len() >= 3 {
+        for idx in (1..=(out_msgs.len() - 2)).rev() {
+            if attach_cache_control_to_message(&mut out_msgs[idx]) {
+                break;
+            }
+        }
+    }
+    (out_msgs, out_tools)
+}
+
 pub async fn complete(
     client: &Client,
     provider: &Provider,
@@ -203,24 +262,62 @@ pub async fn complete(
 ) -> Result<(Value, crate::assistant::TurnUsage), StreamError> {
     let effort = reasoning_effort.trim();
     let cleaned = clean_api_messages(messages);
-    match complete_once(
-        client,
-        provider,
-        &cleaned,
-        tools,
-        effort,
-        include_usage,
-        channel,
-        cancel_flag,
-        cancel_notify,
-        emitted,
-    )
-    .await
-    {
+    let is_cancelled = || cancel_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst));
+    let use_cache = provider.model.to_ascii_lowercase().contains("claude");
+
+    let first_attempt = if use_cache {
+        let (cached_msgs, cached_tools) = apply_prompt_cache_control(&provider.model, &cleaned, tools);
+        let res = complete_once(
+            client,
+            provider,
+            &cached_msgs,
+            &cached_tools,
+            effort,
+            include_usage,
+            channel,
+            cancel_flag,
+            cancel_notify,
+            emitted,
+        )
+        .await;
+        match res {
+            Err(StreamError(_, false)) if !*emitted && !is_cancelled() => {
+                // Retry without cache_control while preserving effort & include_usage
+                complete_once(
+                    client,
+                    provider,
+                    &cleaned,
+                    tools,
+                    effort,
+                    include_usage,
+                    channel,
+                    cancel_flag,
+                    cancel_notify,
+                    emitted,
+                )
+                .await
+            }
+            other => other,
+        }
+    } else {
+        complete_once(
+            client,
+            provider,
+            &cleaned,
+            tools,
+            effort,
+            include_usage,
+            channel,
+            cancel_flag,
+            cancel_notify,
+            emitted,
+        )
+        .await
+    };
+
+    match first_attempt {
         Err(StreamError(_, false))
-            if !*emitted
-                && !cancel_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
-                && (!effort.is_empty() || include_usage) =>
+            if !*emitted && !is_cancelled() && (!effort.is_empty() || include_usage) =>
         {
             complete_once(
                 client,
@@ -334,14 +431,50 @@ async fn complete_once(
             return Err(invalid("Endpoint báo lỗi trong luồng."));
         }
         if let Some(u) = value.get("usage").and_then(Value::as_object) {
-            if let Some(pt) = u.get("prompt_tokens").and_then(Value::as_u64) {
+            if let Some(pt) = u
+                .get("prompt_tokens")
+                .or_else(|| u.get("input_tokens"))
+                .and_then(Value::as_u64)
+            {
                 usage.prompt_tokens = pt;
             }
-            if let Some(ct) = u.get("completion_tokens").and_then(Value::as_u64) {
+            if let Some(ct) = u
+                .get("completion_tokens")
+                .or_else(|| u.get("output_tokens"))
+                .and_then(Value::as_u64)
+            {
                 usage.completion_tokens = ct;
             }
             if let Some(tt) = u.get("total_tokens").and_then(Value::as_u64) {
                 usage.total_tokens = tt;
+            }
+            if let Some(cr) = u
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .or_else(|| u.get("cache_read_input_tokens"))
+                .and_then(Value::as_u64)
+            {
+                usage.cache_read_tokens = cr;
+            }
+            if let Some(cw) = u
+                .get("cache_creation_input_tokens")
+                .or_else(|| {
+                    u.get("prompt_tokens_details").and_then(|d| {
+                        d.get("cache_write_tokens")
+                            .or_else(|| d.get("cache_creation_tokens"))
+                    })
+                })
+                .and_then(Value::as_u64)
+            {
+                usage.cache_write_tokens = cw;
+            }
+            if let Some(rt) = u
+                .get("completion_tokens_details")
+                .and_then(|d| d.get("reasoning_tokens"))
+                .or_else(|| u.get("reasoning_tokens"))
+                .and_then(Value::as_u64)
+            {
+                usage.reasoning_tokens = rt;
             }
         }
         let Some(choice) = value["choices"].as_array().and_then(|arr| arr.first()) else {
@@ -549,5 +682,39 @@ mod tests {
             Some("{}")
         );
         let _ = server.join();
+    }
+
+    #[test]
+    fn apply_prompt_cache_control_marks_claude_breakpoints_and_skips_openai() {
+        let msgs = vec![
+            json!({"role": "system", "content": "You are Jarvis."}),
+            json!({"role": "user", "content": "First question"}),
+            json!({"role": "assistant", "content": "First answer"}),
+            json!({"role": "user", "content": "Second question"}),
+        ];
+        let tools = vec![
+            json!({"type": "function", "function": {"name": "a"}}),
+            json!({"type": "function", "function": {"name": "b"}}),
+        ];
+
+        let (c_msgs, c_tools) = apply_prompt_cache_control("cc/claude-haiku-5-5", &msgs, &tools);
+        assert_eq!(
+            c_msgs[0]["content"][0]["cache_control"]["type"].as_str(),
+            Some("ephemeral")
+        );
+        assert_eq!(
+            c_msgs[2]["content"][0]["cache_control"]["type"].as_str(),
+            Some("ephemeral")
+        );
+        assert!(c_msgs[3]["content"].is_string());
+        assert_eq!(
+            c_tools[1]["cache_control"]["type"].as_str(),
+            Some("ephemeral")
+        );
+        assert!(c_tools[0].get("cache_control").is_none());
+
+        let (o_msgs, o_tools) = apply_prompt_cache_control("gpt-4o", &msgs, &tools);
+        assert!(o_msgs[0]["content"].is_string());
+        assert!(o_tools[1].get("cache_control").is_none());
     }
 }

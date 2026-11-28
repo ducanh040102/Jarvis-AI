@@ -530,23 +530,191 @@
             <p id="workspace-status" class="status" role="status"></p>
           </fieldset>
           <fieldset id="usage-panel" data-tab="memory">
-            <legend>Thống kê Token &amp; Ước tính chi phí</legend>
-            <div class="usage-cards">
-              <div class="usage-card"><span>Lượt vừa rồi</span><strong id="usage-turn">0</strong></div>
-              <div class="usage-card"><span>Phiên hiện tại</span><strong id="usage-session">0</strong></div>
-              <div class="usage-card"><span>Workspace này</span><strong id="usage-workspace">0</strong></div>
-              <div class="usage-card"><span>Tổng tích lũy</span><strong id="usage-total">0</strong></div>
+            <legend>Thống kê Token &amp; Quản lý chi phí</legend>
+            <div class="usage-subtabs" role="tablist" aria-label="Chế độ xem thống kê">
+              <button type="button" class="usage-subtab" data-usage-view="overview" aria-selected="true">Tổng quan</button>
+              <button type="button" class="usage-subtab" data-usage-view="pricing" aria-selected="false">Bảng giá &amp; Chi tiết Model</button>
             </div>
-            <p id="usage-cost" class="hint"></p>
-            <ul id="usage-models" class="resource-list" aria-label="Token theo từng model"></ul>
-            <div class="grid-two">
-              <div>
-                <label for="input-price">Đơn giá Input (USD / 1M token)</label>
-                <input id="input-price" type="number" min="0" step="0.01" value="0">
+            <div class="usage-toolbar">
+              <span class="usage-live-pill"><i class="usage-live-dot" aria-hidden="true"></i><span id="usage-records-badge">Đang thu thập cục bộ · 0 bản ghi</span></span>
+              <div class="usage-toolbar-actions">
+                <button type="button" id="usage-refresh" class="secondary">Làm mới</button>
+                <button type="button" id="sync-pricing-modelsdev" class="secondary">Đồng bộ models.dev</button>
+                <button type="button" id="sync-pricing-litellm" class="secondary">Đồng bộ LiteLLM</button>
+                <button type="button" id="usage-clear" class="secondary danger">Xóa lịch sử</button>
               </div>
-              <div>
-                <label for="output-price">Đơn giá Output (USD / 1M token)</label>
-                <input id="output-price" type="number" min="0" step="0.01" value="0">
+            </div>
+            <p id="usage-sync-status" class="hint"></p>
+            <div class="usage-filters">
+              <select id="usage-filter-time" aria-label="Lọc theo thời gian">
+                <option value="all">Tất cả thời gian</option>
+                <option value="today">Hôm nay</option>
+                <option value="7d">7 ngày qua</option>
+                <option value="30d">30 ngày qua</option>
+              </select>
+              <select id="usage-filter-model" aria-label="Lọc theo model">
+                <option value="">Tất cả model</option>
+              </select>
+              <select id="usage-filter-workspace" aria-label="Lọc theo workspace">
+                <option value="">Tất cả workspace</option>
+              </select>
+              <select id="usage-filter-status" aria-label="Lọc theo kết quả">
+                <option value="">Tất cả kết quả</option>
+                <option value="success">Thành công</option>
+                <option value="failed">Thất bại</option>
+                <option value="canceled">Đã hủy</option>
+              </select>
+            </div>
+
+            <div id="usage-view-overview">
+              <div class="usage-kpi-grid">
+                <div class="usage-kpi-card"><span class="kpi-label"><i class="kpi-dot dot-blue"></i>Tổng lượt gọi</span><strong id="kpi-requests">0</strong></div>
+                <div class="usage-kpi-card"><span class="kpi-label"><i class="kpi-dot dot-cyan"></i>TPS</span><strong id="kpi-tps">0.0</strong></div>
+                <div class="usage-kpi-card"><span class="kpi-label"><i class="kpi-dot dot-purple"></i>Tổng Token</span><strong id="kpi-tokens">0</strong></div>
+                <div class="usage-kpi-card"><span class="kpi-label"><i class="kpi-dot dot-green"></i>Tỷ lệ thành công</span><strong id="kpi-success-rate" class="kpi-green">0%</strong></div>
+                <div class="usage-kpi-card"><span class="kpi-label"><i class="kpi-dot dot-amber"></i>Cache Hit Rate</span><strong id="kpi-cache-hit" class="kpi-amber">0%</strong></div>
+                <div class="usage-kpi-card"><span class="kpi-label"><i class="kpi-dot dot-blue"></i>Chi phí ước tính</span><strong id="kpi-cost">$0.00</strong></div>
+              </div>
+
+              <div class="usage-charts-grid">
+                <section class="usage-panel-box">
+                  <div class="usage-panel-head">
+                    <h3>Xu hướng Token</h3>
+                  </div>
+                  <div id="usage-trend-legend" class="trend-legend"></div>
+                  <div id="usage-trend-chart" class="trend-chart-wrap"></div>
+                </section>
+                <section class="usage-panel-box">
+                  <div class="usage-panel-head">
+                    <h3>Phân bổ Token</h3>
+                  </div>
+                  <div class="breakdown-top">
+                    <div class="donut-box">
+                      <svg id="usage-donut-svg" viewBox="0 0 120 120" width="126" height="126" role="img" aria-label="Biểu đồ phân bổ token"></svg>
+                      <div class="donut-center">
+                        <strong id="usage-donut-pct">0%</strong>
+                        <span id="usage-donut-sub">Cache read</span>
+                      </div>
+                    </div>
+                    <div class="breakdown-bars">
+                      <div class="bar-row">
+                        <div class="bar-row-head"><span><i class="kpi-dot dot-blue"></i>Uncached Input</span><span id="tb-uncached-val">0 · 0%</span></div>
+                        <div class="bar-track"><div id="tb-uncached-fill" class="bar-fill fill-blue"></div></div>
+                      </div>
+                      <div class="bar-row">
+                        <div class="bar-row-head"><span><i class="kpi-dot dot-amber"></i>Cache Read</span><span id="tb-cache-read-val">0 · 0%</span></div>
+                        <div class="bar-track"><div id="tb-cache-read-fill" class="bar-fill fill-amber"></div></div>
+                      </div>
+                      <div class="bar-row">
+                        <div class="bar-row-head"><span><i class="kpi-dot dot-pink"></i>Cache Write</span><span id="tb-cache-write-val">0 · 0%</span></div>
+                        <div class="bar-track"><div id="tb-cache-write-fill" class="bar-fill fill-pink"></div></div>
+                      </div>
+                      <div class="bar-row">
+                        <div class="bar-row-head"><span><i class="kpi-dot dot-green"></i>Output</span><span id="tb-output-val">0 · 0%</span></div>
+                        <div class="bar-track"><div id="tb-output-fill" class="bar-fill fill-green"></div></div>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="breakdown-mini-row">
+                    <div><span>Input</span><strong id="tb-input-total">0</strong></div>
+                    <div><span>Output</span><strong id="tb-output-total">0</strong></div>
+                    <div><span>Reasoning</span><strong id="tb-reasoning-total">0</strong></div>
+                    <div><span>Cache Hit</span><strong id="tb-cache-hit-sub">0%</strong></div>
+                  </div>
+                  <div class="breakdown-bottom-cards">
+                    <div class="sub-stat-card">
+                      <span class="sub-stat-title">Kết quả lượt gọi</span>
+                      <div class="sub-stat-cols">
+                        <div><span>Thành công</span><strong id="res-success" class="kpi-green">0</strong></div>
+                        <div><span>Lỗi</span><strong id="res-failed" class="kpi-red">0</strong></div>
+                        <div><span>Đã hủy</span><strong id="res-canceled">0</strong></div>
+                      </div>
+                    </div>
+                    <div class="sub-stat-card">
+                      <span class="sub-stat-title">Hiệu năng</span>
+                      <div class="sub-stat-cols">
+                        <div><span>RPM</span><strong id="perf-rpm">0.00</strong></div>
+                        <div><span>Độ trễ TB</span><strong id="perf-latency">0.0 s</strong></div>
+                      </div>
+                    </div>
+                    <div class="sub-stat-card">
+                      <span class="sub-stat-title">Độ phủ bảng giá</span>
+                      <div class="sub-stat-cols">
+                        <div><span>Có giá</span><strong id="cov-priced">0</strong></div>
+                        <div><span>Chưa có giá</span><strong id="cov-unpriced" class="kpi-amber">0</strong></div>
+                      </div>
+                      <button type="button" id="open-pricing-tab" class="link-inline">Cập nhật bảng giá →</button>
+                    </div>
+                  </div>
+                </section>
+              </div>
+
+              <div class="usage-cards usage-scope-row">
+                <div class="usage-card"><span>Lượt vừa rồi</span><strong id="usage-turn">0</strong></div>
+                <div class="usage-card"><span>Phiên hiện tại</span><strong id="usage-session">0</strong></div>
+                <div class="usage-card"><span>Workspace này</span><strong id="usage-workspace">0</strong></div>
+                <div class="usage-card"><span>Tổng tích lũy</span><strong id="usage-total">0</strong></div>
+              </div>
+            </div>
+
+            <div id="usage-view-pricing" hidden>
+              <p id="pricing-catalog-info" class="hint"></p>
+              <div class="pricing-table-wrap">
+                <table id="usage-models-table" class="pricing-table">
+                  <thead>
+                    <tr>
+                      <th>Model</th>
+                      <th>Lượt</th>
+                      <th>Input / Cache / Output</th>
+                      <th>TPS · Độ trễ</th>
+                      <th>Đơn giá ($/1M)</th>
+                      <th>Chi phí</th>
+                      <th>Nguồn</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody id="usage-models-tbody"></tbody>
+                </table>
+              </div>
+              <div class="usage-panel-box pricing-override-box">
+                <h3>Tùy chỉnh đơn giá riêng theo Model (USD / 1M token)</h3>
+                <div class="grid-two">
+                  <div>
+                    <label for="price-override-model">Model ID</label>
+                    <input id="price-override-model" type="text" placeholder="Ví dụ: cc/claude-haiku-5-5">
+                  </div>
+                  <div>
+                    <label for="price-override-in">Input ($/1M)</label>
+                    <input id="price-override-in" type="number" min="0" step="0.001" value="0">
+                  </div>
+                  <div>
+                    <label for="price-override-out">Output ($/1M)</label>
+                    <input id="price-override-out" type="number" min="0" step="0.001" value="0">
+                  </div>
+                  <div>
+                    <label for="price-override-cache-read">Cache Read ($/1M)</label>
+                    <input id="price-override-cache-read" type="number" min="0" step="0.001" value="0">
+                  </div>
+                  <div>
+                    <label for="price-override-cache-write">Cache Write ($/1M)</label>
+                    <input id="price-override-cache-write" type="number" min="0" step="0.001" value="0">
+                  </div>
+                </div>
+                <div class="actions">
+                  <button type="button" id="save-price-override" class="secondary">Lưu giá riêng cho Model</button>
+                  <button type="button" id="clear-price-override" class="secondary">Xóa giá riêng</button>
+                </div>
+                <p id="price-override-status" class="hint"></p>
+              </div>
+              <div class="grid-two">
+                <div>
+                  <label for="input-price">Đơn giá Input mặc định (USD / 1M token — dùng khi model chưa có bảng giá)</label>
+                  <input id="input-price" type="number" min="0" step="0.01" value="0">
+                </div>
+                <div>
+                  <label for="output-price">Đơn giá Output mặc định (USD / 1M token — dùng khi model chưa có bảng giá)</label>
+                  <input id="output-price" type="number" min="0" step="0.01" value="0">
+                </div>
               </div>
             </div>
           </fieldset>

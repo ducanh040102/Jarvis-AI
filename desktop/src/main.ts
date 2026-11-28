@@ -27,6 +27,33 @@ interface UsageSummary {
   total_tokens: number; estimated_cost_usd?: number | null;
   model_totals: { model: string; tokens: number }[];
 }
+interface ModelPrice {
+  input_per_m: number; output_per_m: number;
+  cache_read_per_m: number; cache_write_per_m: number;
+  source: string;
+}
+interface DailyTrendPoint {
+  day: string; total_tokens: number; by_model: Record<string, number>;
+}
+interface ModelBreakdownRow {
+  model: string; requests: number; success_count: number; failed_count: number; canceled_count: number;
+  uncached_input_tokens: number; cache_read_tokens: number; cache_write_tokens: number;
+  output_tokens: number; reasoning_tokens: number; total_tokens: number;
+  avg_latency_secs: number; tps: number; estimated_cost_usd: number;
+  price?: ModelPrice | null;
+}
+interface UsageAnalytics {
+  stored_records: number; filtered_records: number; available_models: string[];
+  total_requests: number; success_count: number; failed_count: number; canceled_count: number;
+  success_rate: number; tps: number; rpm: number; avg_latency_secs: number;
+  total_tokens: number; total_input_tokens: number; uncached_input_tokens: number;
+  cache_read_tokens: number; cache_write_tokens: number; output_tokens: number;
+  reasoning_tokens: number; cache_hit_rate: number; estimated_cost_usd: number;
+  priced_requests: number; unpriced_requests: number;
+  catalog_source: string; catalog_count: number; catalog_updated_at: number;
+  trend_models: string[]; trend_days: DailyTrendPoint[];
+  models: ModelBreakdownRow[];
+}
 interface McpServerView {
   id: string; name: string; transport: string;
   command: string; args: string[]; cwd: string; url: string;
@@ -965,6 +992,7 @@ async function bootMainApp() {
     el("settings-save-bar").hidden = tabName === "about";
     const mainEl = document.querySelector("main");
     if (mainEl) mainEl.scrollTop = 0;
+    if (tabName === "memory") void refreshUsageAnalytics();
   }
 
   function openSettingsAt(tabName: string) {
@@ -1090,25 +1118,330 @@ async function bootMainApp() {
     return n.toLocaleString("vi-VN");
   }
 
+  function formatCompact(n: number): string {
+    if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1)}B`;
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+    if (n >= 10_000) return `${(n / 1_000).toFixed(1)}K`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(2).replace(/\.00$/, "")}K`;
+    return String(n);
+  }
+
+  function formatUsd(val: number): string {
+    if (val >= 10) return `$${val.toFixed(2)}`;
+    if (val >= 0.01) return `$${val.toFixed(3)}`;
+    if (val > 0) return `$${val.toFixed(4)}`;
+    return "$0.00";
+  }
+
+  const TREND_COLORS = ["#4da3ff", "#22c55e", "#a855f7", "#f59e0b", "#ec4899", "#14b8a6", "#64748b"];
+  let activeUsageView = "overview";
+
+  function setUsageSubView(viewName: string) {
+    activeUsageView = viewName;
+    document.querySelectorAll<HTMLButtonElement>(".usage-subtab").forEach((btn) => {
+      btn.setAttribute("aria-selected", String(btn.dataset.usageView === viewName));
+    });
+    el("usage-view-overview").hidden = viewName !== "overview";
+    el("usage-view-pricing").hidden = viewName !== "pricing";
+  }
+
+  function svgEl(tag: string, attrs: Record<string, string | number>): SVGElement {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      node.setAttribute(k, String(v));
+    }
+    return node;
+  }
+
+  function renderTokenTrend(data: UsageAnalytics) {
+    const legend = el("usage-trend-legend");
+    const chartWrap = el("usage-trend-chart");
+    const colorMap = new Map<string, string>();
+    data.trend_models.forEach((m, idx) => {
+      colorMap.set(m, TREND_COLORS[idx % TREND_COLORS.length]);
+    });
+
+    legend.replaceChildren(...data.trend_models.map((m) => {
+      const span = document.createElement("span");
+      span.className = "trend-legend-item";
+      const dot = document.createElement("i");
+      dot.className = "kpi-dot";
+      dot.style.background = colorMap.get(m) ?? "#64748b";
+      span.append(dot, document.createTextNode(m));
+      return span;
+    }));
+
+    if (!data.trend_days.length || data.total_tokens === 0) {
+      const empty = document.createElement("p");
+      empty.className = "hint";
+      empty.textContent = "Chưa có dữ liệu token trong khoảng thời gian đã chọn.";
+      chartWrap.replaceChildren(empty);
+      return;
+    }
+
+    const W = 520;
+    const H = 200;
+    const padL = 46;
+    const padR = 12;
+    const padT = 10;
+    const padB = 26;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const maxTotal = Math.max(...data.trend_days.map((d) => d.total_tokens), 1);
+
+    const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Biểu đồ xu hướng token theo ngày" });
+
+    // Grid lines
+    for (let i = 0; i <= 4; i++) {
+      const ratio = i / 4;
+      const y = padT + plotH * (1 - ratio);
+      svg.append(svgEl("line", {
+        x1: padL, y1: y.toFixed(1), x2: W - padR, y2: y.toFixed(1),
+        stroke: "currentColor", "stroke-opacity": "0.12", "stroke-width": "1",
+      }));
+      const lbl = svgEl("text", {
+        x: padL - 6, y: (y + 3).toFixed(1),
+        "text-anchor": "end", fill: "currentColor", "fill-opacity": "0.55", "font-size": "10",
+      });
+      lbl.textContent = i === 0 ? "0" : formatCompact(Math.round(maxTotal * ratio));
+      svg.append(lbl);
+    }
+
+    const count = data.trend_days.length;
+    const slotW = plotW / Math.max(count, 1);
+    const barW = Math.max(6, Math.min(24, slotW * 0.62));
+    const labelStep = count <= 8 ? 1 : Math.ceil(count / 6);
+
+    data.trend_days.forEach((day, idx) => {
+      const x = padL + idx * slotW + (slotW - barW) / 2;
+      let yCursor = padT + plotH;
+      for (const m of data.trend_models) {
+        const val = day.by_model[m] ?? 0;
+        if (val <= 0) continue;
+        const h = Math.max(1.5, (val / maxTotal) * plotH);
+        yCursor -= h;
+        const rect = svgEl("rect", {
+          x: x.toFixed(1), y: yCursor.toFixed(1), width: barW.toFixed(1), height: h.toFixed(1),
+          rx: "1.5", fill: colorMap.get(m) ?? "#64748b",
+        });
+        const title = svgEl("title", {});
+        title.textContent = `${day.day} · ${m}: ${formatNumber(val)} token`;
+        rect.append(title);
+        svg.append(rect);
+      }
+
+      if (idx % labelStep === 0 || idx === count - 1) {
+        const xLbl = svgEl("text", {
+          x: (x + barW / 2).toFixed(1), y: H - 6,
+          "text-anchor": "middle", fill: "currentColor", "fill-opacity": "0.55", "font-size": "10",
+        });
+        xLbl.textContent = day.day;
+        svg.append(xLbl);
+      }
+    });
+
+    chartWrap.replaceChildren(svg);
+  }
+
+  function renderTokenBreakdown(data: UsageAnalytics) {
+    const sum = data.uncached_input_tokens + data.cache_read_tokens + data.cache_write_tokens + data.output_tokens;
+    const denom = Math.max(sum, 1);
+    const segments = [
+      { id: "uncached", val: data.uncached_input_tokens, color: "#4da3ff" },
+      { id: "cache-read", val: data.cache_read_tokens, color: "#f59e0b" },
+      { id: "cache-write", val: data.cache_write_tokens, color: "#ec4899" },
+      { id: "output", val: data.output_tokens, color: "#22c55e" },
+    ];
+
+    const svg = el("usage-donut-svg");
+    const r = 46;
+    const cx = 60;
+    const cy = 60;
+    const circ = 2 * Math.PI * r;
+    const ringBg = svgEl("circle", {
+      cx, cy, r, fill: "none", stroke: "currentColor", "stroke-opacity": "0.12", "stroke-width": "14",
+    });
+    const nodes: SVGElement[] = [ringBg];
+    if (sum > 0) {
+      let offset = 0;
+      for (const seg of segments) {
+        if (seg.val <= 0) continue;
+        const len = (seg.val / denom) * circ;
+        const arc = svgEl("circle", {
+          cx, cy, r, fill: "none", stroke: seg.color, "stroke-width": "14",
+          "stroke-dasharray": `${len.toFixed(2)} ${(circ - len).toFixed(2)}`,
+          "stroke-dashoffset": (-offset).toFixed(2),
+          transform: `rotate(-90 ${cx} ${cy})`,
+        });
+        nodes.push(arc);
+        offset += len;
+      }
+    }
+    svg.replaceChildren(...nodes);
+
+    const cacheShare = sum > 0 ? (data.cache_read_tokens / denom) * 100 : 0;
+    el("usage-donut-pct").textContent = `${cacheShare.toFixed(1)}%`;
+    el("usage-donut-sub").textContent = "Cache read share";
+
+    for (const seg of segments) {
+      const pct = sum > 0 ? (seg.val / denom) * 100 : 0;
+      el(`tb-${seg.id}-val`).textContent = `${formatCompact(seg.val)} · ${pct.toFixed(1)}%`;
+      el(`tb-${seg.id}-fill`).style.width = `${Math.min(100, pct).toFixed(1)}%`;
+    }
+
+    el("tb-input-total").textContent = formatCompact(data.total_input_tokens);
+    el("tb-output-total").textContent = formatCompact(data.output_tokens);
+    el("tb-reasoning-total").textContent = formatCompact(data.reasoning_tokens);
+    el("tb-cache-hit-sub").textContent = `${data.cache_hit_rate.toFixed(1)}%`;
+
+    el("res-success").textContent = formatCompact(data.success_count);
+    el("res-failed").textContent = formatCompact(data.failed_count);
+    el("res-canceled").textContent = formatCompact(data.canceled_count);
+    el("perf-rpm").textContent = data.rpm.toFixed(2);
+    el("perf-latency").textContent = `${data.avg_latency_secs.toFixed(1)} s`;
+    el("cov-priced").textContent = formatCompact(data.priced_requests);
+    el("cov-unpriced").textContent = formatCompact(data.unpriced_requests);
+  }
+
+  function renderPricingTable(data: UsageAnalytics) {
+    const info = el("pricing-catalog-info");
+    if (data.catalog_count > 0) {
+      const when = data.catalog_updated_at
+        ? new Date(data.catalog_updated_at * 1000).toLocaleString("vi-VN")
+        : "";
+      info.textContent = `Bảng giá đang dùng: ${data.catalog_source} (${formatNumber(data.catalog_count)} model${when ? `, cập nhật ${when}` : ""}) + bảng giá tích hợp offline.`;
+    } else {
+      info.textContent = "Đang dùng bảng giá tích hợp sẵn (offline) cho OpenAI, Anthropic Claude, Google Gemini, DeepSeek. Bấm “Đồng bộ models.dev” hoặc “Đồng bộ LiteLLM” ở trên để tải bảng giá mới nhất.";
+    }
+
+    const tbody = el("usage-models-tbody");
+    if (!data.models.length) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 8;
+      td.className = "hint";
+      td.textContent = "Chưa có dữ liệu model nào trong bộ lọc hiện tại.";
+      tr.append(td);
+      tbody.replaceChildren(tr);
+      return;
+    }
+
+    tbody.replaceChildren(...data.models.map((row) => {
+      const tr = document.createElement("tr");
+
+      const tdModel = document.createElement("td");
+      const strongModel = document.createElement("strong");
+      strongModel.textContent = row.model;
+      tdModel.append(strongModel);
+
+      const tdReq = document.createElement("td");
+      tdReq.textContent = `${formatNumber(row.requests)} (${row.success_count}/${row.failed_count}/${row.canceled_count})`;
+      tdReq.title = "Tổng (Thành công / Thất bại / Đã hủy)";
+
+      const tdTok = document.createElement("td");
+      tdTok.textContent = `${formatCompact(row.uncached_input_tokens)} / ${formatCompact(row.cache_read_tokens)} / ${formatCompact(row.output_tokens)}`;
+      tdTok.title = `Uncached: ${formatNumber(row.uncached_input_tokens)}, Cache Read: ${formatNumber(row.cache_read_tokens)}, Cache Write: ${formatNumber(row.cache_write_tokens)}, Output: ${formatNumber(row.output_tokens)}, Reasoning: ${formatNumber(row.reasoning_tokens)}`;
+
+      const tdPerf = document.createElement("td");
+      tdPerf.textContent = `${row.tps.toFixed(1)} · ${row.avg_latency_secs.toFixed(1)}s`;
+
+      const tdRate = document.createElement("td");
+      tdRate.textContent = row.price
+        ? `$${row.price.input_per_m.toFixed(2)} / $${row.price.output_per_m.toFixed(2)}`
+        : "Chưa có giá";
+      if (row.price) {
+        tdRate.title = `Input: $${row.price.input_per_m}/1M · Output: $${row.price.output_per_m}/1M · Cache Read: $${row.price.cache_read_per_m}/1M · Cache Write: $${row.price.cache_write_per_m}/1M`;
+      }
+
+      const tdCost = document.createElement("td");
+      const costStrong = document.createElement("strong");
+      costStrong.textContent = row.price ? formatUsd(row.estimated_cost_usd) : "—";
+      tdCost.append(costStrong);
+
+      const tdSrc = document.createElement("td");
+      const badge = document.createElement("span");
+      badge.className = `price-source-badge ${row.price ? "priced" : "unpriced"}`;
+      badge.textContent = row.price ? row.price.source : "unpriced";
+      tdSrc.append(badge);
+
+      const tdAct = document.createElement("td");
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "secondary";
+      editBtn.textContent = "Sửa giá";
+      editBtn.onclick = () => {
+        input("price-override-model").value = row.model;
+        input("price-override-in").value = String(row.price?.input_per_m ?? 0);
+        input("price-override-out").value = String(row.price?.output_per_m ?? 0);
+        input("price-override-cache-read").value = String(row.price?.cache_read_per_m ?? 0);
+        input("price-override-cache-write").value = String(row.price?.cache_write_per_m ?? 0);
+        setUsageSubView("pricing");
+        input("price-override-in").focus();
+      };
+      tdAct.append(editBtn);
+
+      tr.append(tdModel, tdReq, tdTok, tdPerf, tdRate, tdCost, tdSrc, tdAct);
+      return tr;
+    }));
+  }
+
+  function syncUsageFilterOptions(data: UsageAnalytics) {
+    const modelSel = select("usage-filter-model");
+    const prevModel = modelSel.value;
+    fillSelect(
+      modelSel,
+      [{ value: "", label: "Tất cả model" }, ...data.available_models.map((m) => ({ value: m, label: m }))],
+      data.available_models.includes(prevModel) ? prevModel : "",
+    );
+
+    const wsSel = select("usage-filter-workspace");
+    const prevWs = wsSel.value;
+    const wsOpts = [
+      { value: "", label: "Tất cả workspace" },
+      ...(workspace?.entries ?? []).map((w) => ({ value: String(w.id), label: w.name })),
+    ];
+    fillSelect(wsSel, wsOpts, wsOpts.some((o) => o.value === prevWs) ? prevWs : "");
+  }
+
+  function renderUsageAnalytics(data: UsageAnalytics) {
+    syncUsageFilterOptions(data);
+    el("usage-records-badge").textContent = `Đang thu thập cục bộ · ${formatCompact(data.stored_records)} bản ghi`;
+    el("kpi-requests").textContent = formatCompact(data.total_requests);
+    el("kpi-tps").textContent = data.tps.toFixed(1);
+    el("kpi-tokens").textContent = formatCompact(data.total_tokens);
+    el("kpi-success-rate").textContent = `${data.success_rate.toFixed(1)}%`;
+    el("kpi-cache-hit").textContent = `${data.cache_hit_rate.toFixed(1)}%`;
+    el("kpi-cost").textContent = formatUsd(data.estimated_cost_usd);
+
+    renderTokenTrend(data);
+    renderTokenBreakdown(data);
+    renderPricingTable(data);
+  }
+
   function renderUsage(usage: UsageSummary) {
     el("usage-turn").textContent = formatNumber(usage.last_turn_tokens);
     el("usage-session").textContent = formatNumber(usage.session_tokens);
     el("usage-workspace").textContent = formatNumber(usage.workspace_tokens);
     el("usage-total").textContent = formatNumber(usage.total_tokens);
-    el("usage-cost").textContent = usage.estimated_cost_usd != null
-      ? `Chi phí ước tính tích lũy: $${usage.estimated_cost_usd.toFixed(4)} USD`
-      : usage.total_tokens > 0
-        ? "Nhập đơn giá Input/Output bên dưới để ước tính chi phí USD."
-        : "Chưa có số liệu token (sẽ tự động ghi nhận khi endpoint trả về usage).";
-    el("usage-models").replaceChildren(...usage.model_totals.map(({ model, tokens }) => {
-      const li = document.createElement("li");
-      const name = document.createElement("span");
-      name.textContent = model;
-      const badge = document.createElement("strong");
-      badge.textContent = `${formatNumber(tokens)} token`;
-      li.append(name, badge);
-      return li;
-    }));
+  }
+
+  async function refreshUsageAnalytics() {
+    try {
+      const timeRange = select("usage-filter-time").value || "all";
+      const model = select("usage-filter-model").value || null;
+      const wsRaw = select("usage-filter-workspace").value;
+      const workspaceId = wsRaw ? Number(wsRaw) : null;
+      const status = select("usage-filter-status").value || null;
+      const analytics = await invoke<UsageAnalytics>("get_usage_analytics", {
+        timeRange,
+        model,
+        workspaceId,
+        status,
+      });
+      renderUsageAnalytics(analytics);
+    } catch {
+      // Non-critical UI telemetry refresh
+    }
   }
 
   async function refreshUsageSummary() {
@@ -1120,6 +1453,9 @@ async function bootMainApp() {
       });
       if (snapshot) snapshot.usage = usage;
       renderUsage(usage);
+      if (activeSettingsTab === "memory" && !el("settings").hidden) {
+        void refreshUsageAnalytics();
+      }
     } catch {
       // Non-critical UI telemetry refresh
     }
@@ -2299,6 +2635,54 @@ async function bootMainApp() {
     btn.onclick = () => setSettingsTab(btn.dataset.settingsTab || "general");
   });
   setSettingsTab(activeSettingsTab);
+  document.querySelectorAll<HTMLButtonElement>(".usage-subtab").forEach((btn) => {
+    btn.onclick = () => setUsageSubView(btn.dataset.usageView || "overview");
+  });
+  setUsageSubView(activeUsageView);
+  el("open-pricing-tab").onclick = () => setUsageSubView("pricing");
+  el("usage-refresh").onclick = () => void refreshUsageAnalytics();
+  for (const fid of ["usage-filter-time", "usage-filter-model", "usage-filter-workspace", "usage-filter-status"]) {
+    select(fid).onchange = () => void refreshUsageAnalytics();
+  }
+  const runPricingSync = async (source: "models.dev" | "litellm") => {
+    const status = el("usage-sync-status");
+    status.textContent = `Đang tải bảng giá từ ${source}…`;
+    try {
+      const res = await invoke<{ source: string; count: number }>("sync_model_pricing", { source });
+      status.textContent = `Đã đồng bộ ${formatNumber(res.count)} đơn giá model từ ${res.source}.`;
+      await refreshUsageAnalytics();
+    } catch (err) {
+      status.textContent = String(err);
+    }
+  };
+  el("sync-pricing-modelsdev").onclick = () => void runPricingSync("models.dev");
+  el("sync-pricing-litellm").onclick = () => void runPricingSync("litellm");
+  el("usage-clear").onclick = () => void action(async () => {
+    const count = await invoke<number>("clear_usage_history");
+    await refreshUsageSummary();
+    await refreshUsageAnalytics();
+    return `Đã xóa ${formatNumber(count)} bản ghi thống kê.`;
+  }, "usage-sync-status");
+  el("save-price-override").onclick = () => void action(async () => {
+    const model = input("price-override-model").value.trim();
+    if (!model) return "Hãy nhập Model ID hoặc bấm “Sửa giá” ở bảng trên.";
+    await invoke("set_model_price_override", {
+      model,
+      inputPerM: Number(input("price-override-in").value) || 0,
+      outputPerM: Number(input("price-override-out").value) || 0,
+      cacheReadPerM: Number(input("price-override-cache-read").value) || 0,
+      cacheWritePerM: Number(input("price-override-cache-write").value) || 0,
+    });
+    await refreshUsageAnalytics();
+    return `Đã lưu đơn giá riêng cho ${model}.`;
+  }, "price-override-status");
+  el("clear-price-override").onclick = () => void action(async () => {
+    const model = input("price-override-model").value.trim();
+    if (!model) return "Hãy nhập Model ID cần xóa đơn giá riêng.";
+    await invoke("clear_model_price_override", { model });
+    await refreshUsageAnalytics();
+    return `Đã xóa đơn giá riêng của ${model}.`;
+  }, "price-override-status");
   input("app-search").oninput = () => renderApps();
   el("toggle-rail").onclick = () => {
     el("app-shell").classList.toggle("rail-collapsed");
