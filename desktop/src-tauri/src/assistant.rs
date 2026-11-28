@@ -738,12 +738,11 @@ pub fn capture_active_window_data_url() -> Outcome<(String, String)> {
             return Err("Chụp cửa sổ đang mở thất bại.".into());
         }
 
-        let tmp = tempfile::Builder::new()
+        let tmp_dir = tempfile::Builder::new()
             .prefix("jarvis-vision-")
-            .suffix(".png")
-            .tempfile()
+            .tempdir()
             .map_err(|e| e.to_string())?;
-        let tmp_path = tmp.path().to_path_buf();
+        let tmp_path = tmp_dir.path().join("capture.png");
 
         let mut token = 0usize;
         let input = GdiplusStartupInput {

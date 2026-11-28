@@ -93,20 +93,100 @@ pub enum ChatEvent {
 
 pub struct StreamError(pub String, pub bool);
 
-fn clean_api_messages(messages: &[Value]) -> Vec<Value> {
+pub fn normalize_tool_arguments(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "{}".to_owned();
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(_)) => trimmed.to_owned(),
+        _ => "{}".to_owned(),
+    }
+}
+
+pub fn clean_api_messages(messages: &[Value]) -> Vec<Value> {
     messages
         .iter()
         .map(|m| {
-            if let Some(obj) = m.as_object() {
-                if obj.contains_key("_jarvis_steps") {
-                    let mut c = obj.clone();
-                    c.remove("_jarvis_steps");
-                    return Value::Object(c);
+            let Some(obj) = m.as_object() else {
+                return m.clone();
+            };
+            let mut changed = false;
+            let mut c = obj.clone();
+            if c.remove("_jarvis_steps").is_some() {
+                changed = true;
+            }
+            if let Some(Value::Array(calls)) = c.get_mut("tool_calls") {
+                for call in calls.iter_mut() {
+                    if let Some(func) = call.get_mut("function").and_then(Value::as_object_mut) {
+                        let normalized = match func.get("arguments") {
+                            Some(Value::String(s)) => normalize_tool_arguments(s),
+                            Some(Value::Object(map)) => {
+                                Value::Object(map.clone()).to_string()
+                            }
+                            _ => "{}".to_owned(),
+                        };
+                        if func.get("arguments").and_then(Value::as_str)
+                            != Some(normalized.as_str())
+                        {
+                            func.insert("arguments".into(), Value::String(normalized));
+                            changed = true;
+                        }
+                    }
                 }
             }
-            m.clone()
+            if changed {
+                Value::Object(c)
+            } else {
+                m.clone()
+            }
         })
         .collect()
+}
+
+async fn wait_cancelled(
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    cancel_notify: Option<&tokio::sync::Notify>,
+) {
+    let Some(flag) = cancel_flag else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    if flag.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    if let Some(notify) = cancel_notify {
+        loop {
+            let notified = notify.notified();
+            if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+            if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+        }
+    } else {
+        loop {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+        }
+    }
+}
+
+pub async fn race_cancel<T, F: std::future::Future<Output = T>>(
+    fut: F,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    cancel_notify: Option<&tokio::sync::Notify>,
+) -> Option<T> {
+    let cancel_fut = std::pin::pin!(wait_cancelled(cancel_flag, cancel_notify));
+    let work_fut = std::pin::pin!(fut);
+    match futures_util::future::select(cancel_fut, work_fut).await {
+        futures_util::future::Either::Left((_, _)) => None,
+        futures_util::future::Either::Right((val, _)) => Some(val),
+    }
 }
 
 pub async fn complete(
@@ -118,6 +198,7 @@ pub async fn complete(
     include_usage: bool,
     channel: Option<&Channel<ChatEvent>>,
     cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    cancel_notify: Option<&tokio::sync::Notify>,
     emitted: &mut bool,
 ) -> Result<(Value, crate::assistant::TurnUsage), StreamError> {
     let effort = reasoning_effort.trim();
@@ -131,6 +212,7 @@ pub async fn complete(
         include_usage,
         channel,
         cancel_flag,
+        cancel_notify,
         emitted,
     )
     .await
@@ -149,6 +231,7 @@ pub async fn complete(
                 false,
                 channel,
                 cancel_flag,
+                cancel_notify,
                 emitted,
             )
             .await
@@ -166,10 +249,14 @@ async fn complete_once(
     include_usage: bool,
     channel: Option<&Channel<ChatEvent>>,
     cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    cancel_notify: Option<&tokio::sync::Notify>,
     emitted: &mut bool,
 ) -> Result<(Value, crate::assistant::TurnUsage), StreamError> {
     let invalid = |message: &str| StreamError(message.into(), false);
     let network = || StreamError("Mất kết nối hoặc endpoint hết thời gian chờ.".into(), true);
+    if cancel_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst)) {
+        return Err(invalid("Đã dừng lượt thực thi theo yêu cầu."));
+    }
     let endpoint = format!(
         "{}/chat/completions",
         provider.url.as_str().trim_end_matches('/')
@@ -184,20 +271,23 @@ async fn complete_once(
     if include_usage {
         body["stream_options"] = json!({"include_usage": true});
     }
-    let response = client
+    let send_fut = client
         .post(endpoint)
         .bearer_auth(&provider.key)
         .header("Accept", "text/event-stream")
         .json(&body)
-        .send()
-        .await
-        .map_err(|_| network())?;
+        .send();
+    let response = match race_cancel(send_fut, cancel_flag, cancel_notify).await {
+        Some(res) => res.map_err(|_| network())?,
+        None => return Err(invalid("Đã dừng lượt thực thi theo yêu cầu.")),
+    };
     if !response.status().is_success() {
         let status = response.status().as_u16();
-        let detail = response
-            .text()
-            .await
-            .ok()
+        let raw_body = match race_cancel(response.text(), cancel_flag, cancel_notify).await {
+            Some(res) => res.ok(),
+            None => return Err(invalid("Đã dừng lượt thực thi theo yêu cầu.")),
+        };
+        let detail = raw_body
             .and_then(|body| serde_json::from_str::<Value>(&body).ok())
             .and_then(|json| {
                 json["error"]["message"]
@@ -220,10 +310,14 @@ async fn complete_once(
     let mut calls: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
     let mut finish = String::new();
     let mut usage = crate::assistant::TurnUsage::default();
-    while let Some(event) = stream.next().await {
-        if cancel_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst)) {
-            return Err(invalid("Đã dừng lượt thực thi theo yêu cầu."));
-        }
+    loop {
+        let maybe_event = match race_cancel(stream.next(), cancel_flag, cancel_notify).await {
+            Some(ev) => ev,
+            None => return Err(invalid("Đã dừng lượt thực thi theo yêu cầu.")),
+        };
+        let Some(event) = maybe_event else {
+            break;
+        };
         let event = event.map_err(|_| network())?;
         if event.data == "[DONE]" {
             break;
@@ -270,8 +364,16 @@ async fn complete_once(
             for chunk in chunks {
                 let index = chunk["index"].as_u64().unwrap_or(0);
                 let (id, name, args) = calls.entry(index).or_default();
-                id.push_str(chunk["id"].as_str().unwrap_or(""));
-                name.push_str(chunk["function"]["name"].as_str().unwrap_or(""));
+                if let Some(cid) = chunk["id"].as_str().filter(|s| !s.is_empty()) {
+                    if id.is_empty() {
+                        id.push_str(cid);
+                    }
+                }
+                if let Some(cname) = chunk["function"]["name"].as_str().filter(|s| !s.is_empty()) {
+                    if name.is_empty() {
+                        name.push_str(cname);
+                    }
+                }
                 args.push_str(chunk["function"]["arguments"].as_str().unwrap_or(""));
             }
         }
@@ -286,7 +388,8 @@ async fn complete_once(
             calls
                 .into_values()
                 .map(|(id, name, arguments)| {
-                    json!({"id": id, "type": "function", "function": {"name": name, "arguments": arguments}})
+                    let normalized_args = normalize_tool_arguments(&arguments);
+                    json!({"id": id, "type": "function", "function": {"name": name, "arguments": normalized_args}})
                 })
                 .collect(),
         );
@@ -299,4 +402,152 @@ async fn complete_once(
         return Ok((result, usage));
     }
     Err(invalid("Endpoint chưa trả về một lượt hoàn chỉnh."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{atomic::AtomicBool, Arc};
+
+    #[test]
+    fn normalize_tool_arguments_handles_empty_and_invalid() {
+        assert_eq!(normalize_tool_arguments(""), "{}");
+        assert_eq!(normalize_tool_arguments("   \n\t "), "{}");
+        assert_eq!(normalize_tool_arguments("null"), "{}");
+        assert_eq!(normalize_tool_arguments("[1,2]"), "{}");
+        assert_eq!(normalize_tool_arguments("not-json"), "{}");
+        assert_eq!(normalize_tool_arguments(r#"{"a":1}"#), r#"{"a":1}"#);
+    }
+
+    #[test]
+    fn clean_api_messages_sanitizes_empty_tool_arguments() {
+        let msgs = vec![
+            json!({
+                "role": "assistant",
+                "content": "",
+                "_jarvis_steps": [{"step_id": "1"}],
+                "tool_calls": [{
+                    "id": "toolu_1",
+                    "type": "function",
+                    "function": {"name": "take_screenshot", "arguments": ""}
+                }]
+            }),
+            json!({"role": "tool", "tool_call_id": "toolu_1", "content": "{\"ok\":true}"}),
+        ];
+        let cleaned = clean_api_messages(&msgs);
+        assert!(cleaned[0].get("_jarvis_steps").is_none());
+        assert_eq!(
+            cleaned[0]["tool_calls"][0]["function"]["arguments"].as_str(),
+            Some("{}")
+        );
+    }
+
+    #[test]
+    fn complete_aborts_immediately_on_cancel_notify() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((_sock, _)) = listener.accept() {
+                // Hold connection open without sending response
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        });
+
+        let provider = Provider {
+            url: format!("http://{addr}/v1").parse().unwrap(),
+            model: "test-model".into(),
+            key: "test-key".into(),
+        };
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(tokio::sync::Notify::new());
+
+        let flag_clone = cancel_flag.clone();
+        let notify_clone = cancel_notify.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            flag_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            notify_clone.notify_waiters();
+        });
+
+        let t0 = std::time::Instant::now();
+        let mut emitted = false;
+        let res = tauri::async_runtime::block_on(complete(
+            &client().unwrap(),
+            &provider,
+            &[json!({"role": "user", "content": "hi"})],
+            &[],
+            "",
+            false,
+            None,
+            Some(&cancel_flag),
+            Some(&cancel_notify),
+            &mut emitted,
+        ));
+
+        assert!(res.is_err());
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "expected fast cancel, took {:?}",
+            t0.elapsed()
+        );
+        drop(server);
+    }
+
+    #[test]
+    fn complete_deduplicates_tool_id_and_normalizes_empty_args() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf);
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"toolu_abc\",\"function\":{\"name\":\"take_screenshot\",\"arguments\":\"\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"toolu_abc\",\"function\":{\"name\":\"take_screenshot\",\"arguments\":\"\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes());
+        });
+
+        let provider = Provider {
+            url: format!("http://{addr}/v1").parse().unwrap(),
+            model: "test-model".into(),
+            key: "test-key".into(),
+        };
+        let mut emitted = false;
+        let (msg, _) = tauri::async_runtime::block_on(complete(
+            &client().unwrap(),
+            &provider,
+            &[json!({"role": "user", "content": "chụp màn hình"})],
+            &[],
+            "",
+            false,
+            None,
+            None,
+            None,
+            &mut emitted,
+        ))
+        .map_err(|e| e.0)
+        .unwrap();
+
+        assert_eq!(msg["tool_calls"][0]["id"].as_str(), Some("toolu_abc"));
+        assert_eq!(
+            msg["tool_calls"][0]["function"]["name"].as_str(),
+            Some("take_screenshot")
+        );
+        assert_eq!(
+            msg["tool_calls"][0]["function"]["arguments"].as_str(),
+            Some("{}")
+        );
+        let _ = server.join();
+    }
 }

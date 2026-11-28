@@ -335,6 +335,98 @@ pub async fn download_update_installer(
     Ok(dest)
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct RecentRelease {
+    pub tag: String,
+    pub name: String,
+    pub published_at: String,
+    pub notes: String,
+    pub url: String,
+}
+
+fn builtin_recent_releases() -> Vec<RecentRelease> {
+    vec![
+        RecentRelease {
+            tag: "v0.1.1".into(),
+            name: "Jarvis Desktop v0.1.1".into(),
+            published_at: "2026-11-28".into(),
+            notes: "- Quét & chọn tệp .exe kiểu Playnite (kèm icon thật, sửa tên trực tiếp, lọc thông minh).\n- Đồng bộ Cargo.lock và package-lock.json trong bump-version.ps1.".into(),
+            url: "https://github.com/ducanh040102/Jarvis-AI/releases/tag/v0.1.1".into(),
+        },
+        RecentRelease {
+            tag: "v0.1.0".into(),
+            name: "Jarvis Desktop v0.1.0".into(),
+            published_at: "2026-11-28".into(),
+            notes: "- Onboarding Wizard 3 bước cho máy sạch.\n- Giọng đọc tiếng Việt Piper Standalone (Zero-Setup), Cloud TTS & Whisper GPU Vulkan.\n- Xuất báo cáo chẩn đoán 1-click & GitHub Actions Release tự động.".into(),
+            url: "https://github.com/ducanh040102/Jarvis-AI/releases/tag/v0.1.0".into(),
+        },
+    ]
+}
+
+pub async fn fetch_recent_releases(client: &Client) -> Vec<RecentRelease> {
+    let url = "https://api.github.com/repos/ducanh040102/Jarvis-AI/releases?per_page=5";
+    let Ok(resp) = client
+        .get(url)
+        .header("User-Agent", format!("Jarvis-Desktop/{CURRENT_VERSION}"))
+        .header("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+    else {
+        return builtin_recent_releases();
+    };
+    if !resp.status().is_success() {
+        return builtin_recent_releases();
+    }
+    let Ok(list) = resp.json::<Vec<Value>>().await else {
+        return builtin_recent_releases();
+    };
+    let parsed: Vec<RecentRelease> = list
+        .into_iter()
+        .filter_map(|item| {
+            let tag = item.get("tag_name").and_then(Value::as_str)?.trim().to_owned();
+            if tag.is_empty() {
+                return None;
+            }
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&tag)
+                .to_owned();
+            let published_at = item
+                .get("published_at")
+                .and_then(Value::as_str)
+                .map(|s| s.chars().take(10).collect())
+                .unwrap_or_default();
+            let notes = item
+                .get("body")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let url = item
+                .get("html_url")
+                .and_then(Value::as_str)
+                .unwrap_or("https://github.com/ducanh040102/Jarvis-AI/releases")
+                .to_owned();
+            Some(RecentRelease {
+                tag,
+                name,
+                published_at,
+                notes,
+                url,
+            })
+        })
+        .collect();
+    if parsed.is_empty() {
+        builtin_recent_releases()
+    } else {
+        parsed
+    }
+}
+
 pub fn launch_silent_installer_and_relaunch(installer_path: &Path) -> Outcome<()> {
     let pid = std::process::id();
     let current_exe = std::env::current_exe().unwrap_or_default();

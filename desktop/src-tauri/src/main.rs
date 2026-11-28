@@ -175,6 +175,7 @@ struct AppState {
     timers: Arc<assistant::TimerManager>,
     mcp: Arc<mcp::McpManager>,
     cancel_turn: Arc<std::sync::atomic::AtomicBool>,
+    cancel_notify: Arc<tokio::sync::Notify>,
     root: PathBuf,
     client: reqwest::Client,
     local: local::Local,
@@ -793,6 +794,7 @@ async fn test_connection(
         false,
         None,
         None,
+        None,
         &mut false,
     )
     .await
@@ -900,6 +902,42 @@ async fn install_app_update(
         app_handle.exit(0);
     });
     Ok("Đang cập nhật và khởi động lại Jarvis…".into())
+}
+
+#[tauri::command]
+async fn get_recent_releases(state: State<'_, AppState>) -> Outcome<Vec<updater::RecentRelease>> {
+    Ok(updater::fetch_recent_releases(&state.client).await)
+}
+
+#[tauri::command]
+fn set_auto_check_updates(
+    app: AppHandle,
+    state: State<AppState>,
+    enabled: bool,
+) -> Outcome<Snapshot> {
+    {
+        let mut current = state.profile.lock().unwrap();
+        current.settings.auto_check_updates = enabled;
+        write_json(&state.root.join("profile.json"), &*current)?;
+    }
+    Ok(snapshot(&app, &state))
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Outcome<()> {
+    let trimmed = url.trim();
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "URL không hợp lệ.")?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || trimmed
+            .chars()
+            .any(|c| c == '\\' || c.is_control() || c.is_whitespace())
+    {
+        return Err("Chỉ mở URL HTTP(S) hợp lệ.".into());
+    }
+    windows_tools::execute(Operation::Url { url: parsed.into() }).map(|_| ())
 }
 
 #[tauri::command]
@@ -1096,6 +1134,7 @@ async fn test_tts(app: AppHandle, state: State<'_, AppState>, english: bool) -> 
 fn stop_voice(app: AppHandle, state: State<AppState>) {
     state.cancel_turn.store(true, Ordering::SeqCst);
     state.voice.cancel_recording_flag.store(true, Ordering::SeqCst);
+    state.cancel_notify.notify_waiters();
     state.voice.stop_recording_flag.store(true, Ordering::SeqCst);
     state.voice.playback.stop();
     set_tray_recording(&app, false);
@@ -1104,11 +1143,13 @@ fn stop_voice(app: AppHandle, state: State<AppState>) {
 }
 
 #[tauri::command]
-fn cancel_turn(app: AppHandle, state: State<AppState>) {
+fn cancel_turn(app: AppHandle, state: State<AppState>) -> bool {
     state.cancel_turn.store(true, Ordering::SeqCst);
+    state.cancel_notify.notify_waiters();
     state.voice.playback.stop();
     overlay::set_overlay(&app, "hidden", "");
     let _ = app.emit("voice-state", json!({"phase": "idle", "detail": ""}));
+    state.settings_gate.try_lock().is_err()
 }
 
 #[tauri::command]
@@ -2586,6 +2627,62 @@ async fn execute_chat_turn(
         );
     }
 
+    let result = execute_chat_turn_body(
+        app,
+        state,
+        workspace_id,
+        session_id,
+        prompt,
+        document,
+        history,
+        destination,
+        settings,
+        cloud,
+        config,
+        cloud_tts,
+        events,
+        voice_origin,
+    )
+    .await;
+
+    if events.is_none() {
+        let (value, is_error) = match &result {
+            Ok(status_label) => (status_label.clone(), false),
+            Err(err) => (err.clone(), true),
+        };
+        let _ = app.emit(
+            "background-turn",
+            json!({
+                "phase": "finished",
+                "workspace": workspace_id,
+                "session": session_id,
+                "value": value,
+                "error": is_error,
+            }),
+        );
+    }
+
+    result.map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_chat_turn_body(
+    app: &AppHandle,
+    state: &AppState,
+    workspace_id: u32,
+    session_id: u32,
+    prompt: String,
+    document: Option<String>,
+    history: Vec<Value>,
+    destination: Destination,
+    settings: Settings,
+    cloud: Option<Provider>,
+    config: Config,
+    cloud_tts: Option<voice::CloudTtsConfig>,
+    events: Option<&Channel<ChatEvent>>,
+    voice_origin: bool,
+) -> Outcome<String> {
+
     let speak_mode = if !config.speak_replies.is_empty() {
         config.speak_replies.as_str()
     } else {
@@ -2651,15 +2748,24 @@ async fn execute_chat_turn(
         Some(provider) => provider,
         None => {
             local_guard = Some(state.local.gate.lock().await);
-            state
-                .local
-                .provider(
+            match chat::race_cancel(
+                state.local.provider(
                     &state.client,
                     &state.root.join("qwen"),
                     &settings.local_model,
                     &settings.backend,
-                )
-                .await?
+                ),
+                Some(&state.cancel_turn),
+                Some(&state.cancel_notify),
+            )
+            .await
+            {
+                Some(res) => res?,
+                None => {
+                    overlay::set_overlay(app, "hidden", "");
+                    return Err("Đã dừng lượt thực thi.".into());
+                }
+            }
         }
     };
     if let Some(ch) = events {
@@ -2671,11 +2777,19 @@ async fn execute_chat_turn(
         );
     }
 
-    if !config.mcp_servers.is_empty() {
-        state
-            .mcp
-            .ensure_workspace_tools(&state.root, &state.client, &config.mcp_servers)
-            .await;
+    if !config.mcp_servers.is_empty()
+        && chat::race_cancel(
+            state
+                .mcp
+                .ensure_workspace_tools(&state.root, &state.client, &config.mcp_servers),
+            Some(&state.cancel_turn),
+            Some(&state.cancel_notify),
+        )
+        .await
+        .is_none()
+    {
+        overlay::set_overlay(app, "hidden", "");
+        return Err("Đã dừng lượt thực thi.".into());
     }
 
     let memory_block = state.memory.lock().unwrap().prompt_section(workspace_id);
@@ -2777,6 +2891,7 @@ async fn execute_chat_turn(
             include_usage,
             Some(&proxy_channel),
             Some(&state.cancel_turn),
+            Some(&state.cancel_notify),
             &mut emitted,
         )
         .await;
@@ -2790,16 +2905,24 @@ async fn execute_chat_turn(
                     && local_guard.is_none() =>
             {
                 local_guard = Some(state.local.gate.lock().await);
-                provider = state
-                    .local
-                    .provider(
+                provider = match chat::race_cancel(
+                    state.local.provider(
                         &state.client,
                         &state.root.join("qwen"),
                         &settings.local_model,
                         &settings.backend,
-                    )
-                    .await
-                    .map_err(|local_error| format!("{} {local_error}", error.0))?;
+                    ),
+                    Some(&state.cancel_turn),
+                    Some(&state.cancel_notify),
+                )
+                .await
+                {
+                    Some(res) => res.map_err(|local_error| format!("{} {local_error}", error.0))?,
+                    None => {
+                        overlay::set_overlay(app, "hidden", "");
+                        return Err("Đã dừng lượt thực thi.".into());
+                    }
+                };
                 let label = format!("{} · dự phòng", provider.model);
                 if let Some(ch) = events {
                     let _ = ch.send(ChatEvent::Provider(label.clone()));
@@ -2818,6 +2941,7 @@ async fn execute_chat_turn(
                     false,
                     Some(&proxy_channel),
                     Some(&state.cancel_turn),
+                    Some(&state.cancel_notify),
                     &mut emitted,
                 )
                 .await
@@ -2901,16 +3025,27 @@ async fn execute_chat_turn(
             emit_tool_step(&running_evt);
 
             let t0 = std::time::Instant::now();
-            let outcome = dispatch_tool(
-                app,
-                state,
-                &settings,
-                workspace_id,
-                &config,
-                name,
-                raw_args,
+            let outcome = match chat::race_cancel(
+                dispatch_tool(
+                    app,
+                    state,
+                    &settings,
+                    workspace_id,
+                    &config,
+                    name,
+                    raw_args,
+                ),
+                Some(&state.cancel_turn),
+                Some(&state.cancel_notify),
             )
-            .await;
+            .await
+            {
+                Some(res) => res,
+                None => {
+                    cancelled_mid_tools = true;
+                    Err("Người dùng đã dừng lượt thực thi.".into())
+                }
+            };
             let elapsed_ms = t0.elapsed().as_millis() as u64;
 
             let (result, is_err) = match outcome {
@@ -2961,12 +3096,6 @@ async fn execute_chat_turn(
 
         if cancelled_mid_tools || state.cancel_turn.load(Ordering::SeqCst) {
             overlay::set_overlay(app, "hidden", "");
-            if events.is_none() {
-                let _ = app.emit(
-                    "background-turn",
-                    json!({"phase": "finished", "workspace": workspace_id, "session": session_id, "value": "Đã dừng lượt thực thi."}),
-                );
-            }
             return Err("Đã dừng lượt thực thi.".into());
         }
 
@@ -3007,11 +3136,6 @@ async fn execute_chat_turn(
             };
             if let Some(ch) = events {
                 let _ = ch.send(ChatEvent::Provider(status_label.clone()));
-            } else {
-                let _ = app.emit(
-                    "background-turn",
-                    json!({"phase": "finished", "workspace": workspace_id, "session": session_id, "value": status_label}),
-                );
             }
             if !should_speak && voice_origin {
                 overlay::set_overlay(app, "hidden", "");
@@ -3036,7 +3160,7 @@ async fn execute_chat_turn(
                     step_text,
                 );
             }
-            return Ok(());
+            return Ok(status_label);
         }
 
         // Insert a visual separator between intermediate step text and next step text if needed
@@ -3092,6 +3216,7 @@ fn spawn_auto_memory_learner(
             &[],
             "",
             false,
+            None,
             None,
             None,
             &mut dummy_emitted,
@@ -4275,6 +4400,9 @@ fn main() {
             remove_local,
             check_app_update,
             install_app_update,
+            get_recent_releases,
+            set_auto_check_updates,
+            open_external_url,
             import_voice_pack,
             download_voice_component,
             remove_voice_pack,
@@ -4320,9 +4448,11 @@ fn main() {
             let initial_voice = loaded_profile.settings.voice.clone();
             let voice_engine = Arc::new(voice::VoiceEngine::default());
             let cancel_turn_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cancel_turn_notify = Arc::new(tokio::sync::Notify::new());
             let handle_for_hk = app.handle().clone();
             let voice_for_hk = voice_engine.clone();
             let cancel_for_hk = cancel_turn_flag.clone();
+            let cancel_notify_for_hk = cancel_turn_notify.clone();
             let (hk_controller, hk_warn) =
                 HotkeyController::spawn(&initial_voice, move |event| match event {
                     HotkeyEvent::OpenWindow => show(&handle_for_hk),
@@ -4334,6 +4464,7 @@ fn main() {
                     }
                     HotkeyEvent::StopAudio => {
                         cancel_for_hk.store(true, Ordering::SeqCst);
+                        cancel_notify_for_hk.notify_waiters();
                         voice_for_hk
                             .cancel_recording_flag
                             .store(true, Ordering::SeqCst);
@@ -4394,6 +4525,7 @@ fn main() {
                 timers: Arc::new(assistant::TimerManager::default()),
                 mcp: Arc::new(mcp::McpManager::default()),
                 cancel_turn: cancel_turn_flag,
+                cancel_notify: cancel_turn_notify,
                 root,
                 client: chat::client()?,
                 local: Default::default(),
@@ -4426,6 +4558,7 @@ fn main() {
                     "stop-audio" => {
                         let state = app.state::<AppState>();
                         state.cancel_turn.store(true, Ordering::SeqCst);
+                        state.cancel_notify.notify_waiters();
                         state
                             .voice
                             .cancel_recording_flag
@@ -4694,7 +4827,7 @@ mod tests {
                 json!({"role": "user", "content": prompt}),
             ];
             let (response, _) = tauri::async_runtime::block_on(chat::complete(
-                &client, &provider, &messages, &tools, "", false, None, None, &mut false,
+                &client, &provider, &messages, &tools, "", false, None, None, None, &mut false,
             ))
             .map_err(|error| error.0)
             .unwrap();
@@ -4805,6 +4938,7 @@ mod tests {
             &schemas(&Settings::default(), &ws_cfg),
             "",
             false,
+            None,
             None,
             None,
             &mut false,
@@ -5755,5 +5889,79 @@ mod tests {
         assert!(report.contains("JARVIS DESKTOP"));
         assert!(!report.contains("sk-secret1234567890abcdef"));
         assert!(!report.contains("topsecret"));
+    }
+
+    #[test]
+    fn audit_builtin_tools_coverage_and_fixes() {
+        // 1. All 27 tools produce schemas when enabled with apps, clipboard, and vision
+        let mut settings = Settings::default();
+        settings
+            .apps
+            .insert("Notepad".into(), r"C:\Windows\System32\notepad.exe".into());
+        let mut ws_cfg = Config::default();
+        ws_cfg.allow_clipboard = true;
+        ws_cfg.allow_vision = true;
+        let built_schemas = schemas(&settings, &ws_cfg);
+        let schema_names: Vec<&str> = built_schemas
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str())
+            .collect();
+        for tool in TOOLS {
+            assert!(
+                schema_names.contains(&tool),
+                "Tool '{tool}' missing from generated schemas"
+            );
+        }
+
+        // 2. inspect_active_window capture_active_window_data_url
+        match assistant::capture_active_window_data_url() {
+            Ok((title, data_url)) => {
+                assert!(!title.is_empty());
+                assert!(data_url.starts_with("data:image/png;base64,"));
+            }
+            Err(err) => {
+                // Only acceptable if there is genuinely no foreground window (headless session)
+                assert!(
+                    err.contains("cửa sổ"),
+                    "Unexpected vision capture failure: {err}"
+                );
+            }
+        }
+
+        // 3. read_clipboard_text
+        let clip = assistant::read_clipboard_text().unwrap();
+        assert!(clip.get("text").is_some());
+
+        // 4. diagnose_windows
+        let diag = assistant::diagnose_windows(60).unwrap();
+        assert!(diag["disks"].is_array());
+        assert!(diag["top_cpu_processes"].is_array());
+        assert!(diag["top_memory_processes"].is_array());
+
+        // 5. dev_tools::run_command cwd does not have \\?\ verbatim prefix
+        let tmp = tempfile::tempdir().unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let cmd_out = tauri::async_runtime::block_on(dev_tools::run_command(
+            &[tmp.path().to_path_buf()],
+            "Write-Output (Get-Location).Path",
+            None,
+            Some(15),
+            &cancel,
+        ))
+        .unwrap();
+        let stdout = cmd_out["stdout"].as_str().unwrap_or("");
+        assert!(!stdout.contains(r"\\?\"), "Unexpected verbatim prefix in cwd: {stdout}");
+        assert_eq!(cmd_out["exit_code"].as_i64(), Some(0));
+
+        // 6. automation::manage_windows & ui_inspect work cleanly without COM errors
+        let wins = automation::manage_windows("list", None, None).unwrap();
+        assert!(wins["windows"].is_array());
+        match automation::ui_inspect(None, None, None, Some(10)) {
+            Ok(res) => assert!(res["elements"].is_array()),
+            Err(err) => assert!(
+                err.contains("tiền cảnh") || err.contains("Không đọc được"),
+                "Unexpected UIA error: {err}"
+            ),
+        }
     }
 }

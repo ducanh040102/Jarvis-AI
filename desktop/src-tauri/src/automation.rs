@@ -53,23 +53,28 @@ extern "system" {
     fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
 }
 
-struct ComApartment;
+struct ComApartment(bool);
 impl ComApartment {
     fn init() -> Outcome<Self> {
         unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-            // S_OK (0), S_FALSE (1), or RPC_E_CHANGED_MODE (0x80010106) are all safe to proceed
-            if hr.is_err() && hr.0 as u32 != 0x8001_0106 {
-                return Err(format!("Không khởi tạo được Windows COM: {hr:?}"));
+            if hr.is_ok() {
+                Ok(Self(true))
+            } else if hr.0 as u32 == 0x8001_0106 {
+                // RPC_E_CHANGED_MODE: thread already has an apartment; do NOT call CoUninitialize
+                Ok(Self(false))
+            } else {
+                Err(format!("Không khởi tạo được Windows COM: {hr:?}"))
             }
-            Ok(Self)
         }
     }
 }
 impl Drop for ComApartment {
     fn drop(&mut self) {
-        unsafe {
-            CoUninitialize();
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
         }
     }
 }

@@ -120,6 +120,7 @@
           <button type="button" role="tab" class="tab-btn" data-settings-tab="workspace" aria-selected="false">Workspace</button>
           <button type="button" role="tab" class="tab-btn" data-settings-tab="mcp" aria-selected="false">MCP Servers</button>
           <button type="button" role="tab" class="tab-btn" data-settings-tab="memory" aria-selected="false">Bộ nhớ &amp; Thống kê</button>
+          <button type="button" role="tab" class="tab-btn" data-settings-tab="about" aria-selected="false">Giới thiệu</button>
         </nav>
         <fieldset id="themes" data-tab="general">
           <legend>Chủ đề</legend>
@@ -582,7 +583,7 @@
             <label class="check"><input id="background" type="checkbox">Thu về khay khi đóng cửa sổ</label>
             <label class="check"><input id="autostart" type="checkbox">Khởi động cùng Windows</label>
           </fieldset>
-          <div class="save-bar">
+          <div id="settings-save-bar" class="save-bar">
             <button class="primary">Lưu tất cả cài đặt</button>
             <button type="button" id="export-diagnostics" class="secondary">Xuất báo cáo chẩn đoán</button>
             <button type="button" id="audit" class="secondary">Xuất nhật ký</button>
@@ -590,6 +591,56 @@
             <p class="status" id="settings-status" role="status"></p>
           </div>
         </form>
+        <section id="about-panel" class="about-panel" data-tab="about" hidden>
+          <div class="about-card">
+            <div class="about-row about-head">
+              <div class="about-brand">
+                <img src="/src-tauri/icons/icon.png" width="42" height="42" alt="" class="about-logo">
+                <div>
+                  <strong class="about-name">Jarvis Desktop</strong>
+                  <span id="about-version" class="about-version">Phiên bản v0.1.1</span>
+                </div>
+              </div>
+              <button type="button" id="about-primary-btn" class="secondary">Kiểm tra cập nhật</button>
+            </div>
+            <div class="about-row">
+              <span id="about-status" class="about-status-text">Nhấn “Kiểm tra cập nhật” để kiểm tra phiên bản mới nhất trên GitHub.</span>
+            </div>
+            <div class="about-row about-toggle-row">
+              <div class="about-toggle-label">
+                <span>Tự động kiểm tra cập nhật khi mở Jarvis</span>
+                <span class="about-help-dot" title="Khi bật, Jarvis sẽ âm thầm kiểm tra GitHub Releases sau khi khởi động và thông báo nếu có bản mới." aria-label="Thông tin">?</span>
+              </div>
+              <label class="check about-switch"><input id="about-auto-update" type="checkbox" checked aria-label="Tự động kiểm tra cập nhật"></label>
+            </div>
+            <div class="about-row">
+              <div class="about-links">
+                <button type="button" id="about-website-btn" class="secondary about-link-btn">
+                  <span class="icon" aria-hidden="true">&#xE774;</span>Trang chủ GitHub
+                </button>
+                <button type="button" id="about-releases-btn" class="secondary about-link-btn">
+                  <span class="icon" aria-hidden="true">&#xE8A7;</span>Ghi chú phát hành
+                </button>
+                <button type="button" id="about-recent-btn" class="secondary about-link-btn">
+                  <span class="icon" aria-hidden="true">&#xE734;</span>Cập nhật gần đây
+                </button>
+              </div>
+              <div id="about-recent-box" class="about-recent-box" hidden></div>
+            </div>
+            <div id="about-star-banner" class="about-star-banner">
+              <div class="about-star-copy">
+                <span class="about-star-icon" aria-hidden="true">&#9733;</span>
+                <span>Nếu Jarvis Desktop hữu ích với bạn, hãy tặng một ngôi sao trên GitHub — điều đó rất có ý nghĩa với chúng tôi</span>
+              </div>
+              <div class="about-star-actions">
+                <button type="button" id="about-star-btn" class="secondary about-star-cta">
+                  <span class="icon" aria-hidden="true">&#xE734;</span>Star trên GitHub
+                </button>
+                <button type="button" id="about-star-dismiss" class="icon-button about-star-close" aria-label="Đóng lời nhắc" title="Đóng">×</button>
+              </div>
+            </div>
+          </div>
+        </section>
       </section>
     </main>
   </div>

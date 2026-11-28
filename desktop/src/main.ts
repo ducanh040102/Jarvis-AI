@@ -63,6 +63,9 @@ interface LocalModelView {
   quality_score: number; speed_score: number; description: string;
   installed: boolean; active: boolean;
 }
+interface RecentRelease {
+  tag: string; name: string; published_at: string; notes: string; url: string;
+}
 interface UpdateCheckResult {
   current_version: string; latest_version: string; has_update: boolean;
   download_url: string; sha256?: string | null; notes: string;
@@ -956,9 +959,10 @@ async function bootMainApp() {
     document.querySelectorAll<HTMLButtonElement>("#settings-tabs .tab-btn").forEach((btn) => {
       btn.setAttribute("aria-selected", String(btn.dataset.settingsTab === tabName));
     });
-    document.querySelectorAll<HTMLElement>("#settings fieldset[data-tab]").forEach((fs) => {
-      fs.hidden = fs.dataset.tab !== tabName;
+    document.querySelectorAll<HTMLElement>("#settings [data-tab]").forEach((panel) => {
+      panel.hidden = panel.dataset.tab !== tabName;
     });
+    el("settings-save-bar").hidden = tabName === "about";
     const mainEl = document.querySelector("main");
     if (mainEl) mainEl.scrollTop = 0;
   }
@@ -1140,6 +1144,7 @@ async function bootMainApp() {
       input("input-price").value = String(settings.input_price_per_m ?? 0);
       input("output-price").value = String(settings.output_price_per_m ?? 0);
       input("auto-check-updates").checked = settings.auto_check_updates ?? true;
+      input("about-auto-update").checked = settings.auto_check_updates ?? true;
       input("update-url").value = settings.update_url || "";
       input("background").checked = settings.background;
       input("fallback").checked = settings.fallback;
@@ -1228,6 +1233,7 @@ async function bootMainApp() {
     renderLocalModels();
     renderUsage(data.usage);
     el("app-version-label").textContent = `v${data.app_version || "0.1.0"}`;
+    el("about-version").textContent = `Phiên bản v${data.app_version || "0.1.0"}`;
     el("key-status").textContent = data.has_key
       ? `Khóa API đã được lưu bằng Windows DPAPI (${settings.base_url || "chưa có URL"}).`
       : "Chưa lưu API key.";
@@ -2135,6 +2141,8 @@ async function bootMainApp() {
     const installBtn = el<HTMLButtonElement>("install-update-btn");
     const banner = el("app-update-banner");
     const bannerText = el("app-update-banner-text");
+    const aboutPrimary = el<HTMLButtonElement>("about-primary-btn");
+    const aboutStatus = el("about-status");
 
     if (res.has_update && res.download_url) {
       pendingUpdate = res;
@@ -2143,6 +2151,9 @@ async function bootMainApp() {
       statusEl.textContent = msg;
       installBtn.hidden = false;
       installBtn.textContent = `Cập nhật lên v${res.latest_version}`;
+      aboutPrimary.className = "about-update-cta";
+      aboutPrimary.textContent = `⬇ Cập nhật lên v${res.latest_version}`;
+      aboutStatus.textContent = `Phiên bản mới khả dụng: v${res.latest_version}${sizeText}`;
       bannerText.textContent = msg;
       banner.hidden = false;
       if (res.notes) {
@@ -2157,10 +2168,15 @@ async function bootMainApp() {
       installBtn.hidden = true;
       banner.hidden = true;
       notesEl.hidden = true;
+      aboutPrimary.className = "secondary";
+      aboutPrimary.textContent = "Kiểm tra cập nhật";
       const msg = res.notes
         ? `Bạn đang dùng phiên bản mới nhất (v${res.current_version}). ${res.notes}`
         : `Bạn đang dùng phiên bản mới nhất (v${res.current_version}).`;
       if (!silent) statusEl.textContent = msg;
+      aboutStatus.textContent = !silent
+        ? msg
+        : `Bạn đang dùng phiên bản v${res.current_version}. Nhấn “Kiểm tra cập nhật” để kiểm tra bản mới.`;
       return msg;
     }
   }
@@ -2174,6 +2190,7 @@ async function bootMainApp() {
     const progress = new Channel<string>();
     progress.onmessage = (text) => {
       el("update-status").textContent = text;
+      el("about-status").textContent = text;
       el("app-update-banner-text").textContent = text;
     };
     return await invoke<string>("install_app_update", {
@@ -2315,8 +2332,26 @@ async function bootMainApp() {
   };
   el("stop-voice").onclick = () => void invoke("stop_voice");
   el("stop-turn").onclick = () => {
+    const btn = el<HTMLButtonElement>("stop-turn");
+    btn.disabled = true;
     el("chat-status").textContent = "Đang dừng khẩn cấp lượt thực thi…";
-    void invoke("cancel_turn");
+    void invoke<boolean>("cancel_turn").then((hadActiveTurn) => {
+      if (!hadActiveTurn && turn) {
+        const stalled = turn;
+        turn = undefined;
+        el("chat-status").textContent = "Đã dừng lượt thực thi.";
+        if (workspace && view && workspace.active === stalled.workspace && view.active === stalled.session) {
+          void invoke<SessionView>("get_sessions", { workspaceId: stalled.workspace })
+            .then((updated) => showSession(updated))
+            .catch(() => showSession(view!))
+            .finally(() => busy());
+        } else {
+          busy();
+        }
+      }
+    }).catch(() => {
+      btn.disabled = false;
+    });
   };
 
   el("refresh-mcp-catalog").onclick = () => void action(async () => {
@@ -2700,6 +2735,82 @@ async function bootMainApp() {
   el("app-update-banner-dismiss").onclick = () => {
     el("app-update-banner").hidden = true;
   };
+  const starDismissKey = "jarvis.about.starDismissed";
+  try {
+    if (localStorage.getItem(starDismissKey) === "1") {
+      el("about-star-banner").hidden = true;
+    }
+  } catch { /* ignore */ }
+  el("about-star-dismiss").onclick = () => {
+    el("about-star-banner").hidden = true;
+    try { localStorage.setItem(starDismissKey, "1"); } catch { /* ignore */ }
+  };
+  const openExternal = (url: string) => void invoke("open_external_url", { url }).catch((err) => {
+    el("about-status").textContent = String(err);
+  });
+  el("about-website-btn").onclick = () => openExternal("https://github.com/ducanh040102/Jarvis-AI");
+  el("about-releases-btn").onclick = () => openExternal("https://github.com/ducanh040102/Jarvis-AI/releases");
+  el("about-star-btn").onclick = () => openExternal("https://github.com/ducanh040102/Jarvis-AI");
+  el("about-primary-btn").onclick = () => void action(async () => {
+    if (pendingUpdate?.download_url) {
+      return await runInstallUpdate();
+    }
+    el("about-status").textContent = "Đang kiểm tra bản cập nhật mới trên GitHub…";
+    const customUrl = input("update-url").value.trim();
+    const res = await invoke<UpdateCheckResult>("check_app_update", { customUrl: customUrl || null });
+    return applyUpdateResult(res, false);
+  }, "about-status");
+  input("about-auto-update").onchange = () => {
+    const enabled = input("about-auto-update").checked;
+    input("auto-check-updates").checked = enabled;
+    void (async () => {
+      try {
+        const snap = await invoke<Snapshot>("set_auto_check_updates", { enabled });
+        showState(snap, false);
+        el("about-status").textContent = enabled
+          ? "Đã bật tự động kiểm tra cập nhật khi mở Jarvis."
+          : "Đã tắt tự động kiểm tra cập nhật.";
+      } catch (err) {
+        el("about-status").textContent = String(err);
+      }
+    })();
+  };
+  input("auto-check-updates").onchange = () => {
+    input("about-auto-update").checked = input("auto-check-updates").checked;
+  };
+  el("about-recent-btn").onclick = () => void (async () => {
+    const box = el("about-recent-box");
+    if (!box.hidden) {
+      box.hidden = true;
+      return;
+    }
+    const btn = el<HTMLButtonElement>("about-recent-btn");
+    btn.disabled = true;
+    try {
+      const items = await invoke<RecentRelease[]>("get_recent_releases");
+      box.replaceChildren(...items.map((rel) => {
+        const card = document.createElement("article");
+        card.className = "about-release-item";
+        const head = document.createElement("div");
+        head.className = "about-release-head";
+        const title = document.createElement("strong");
+        title.textContent = rel.name || rel.tag;
+        const date = document.createElement("span");
+        date.textContent = rel.published_at || rel.tag;
+        head.append(title, date);
+        const notes = document.createElement("pre");
+        notes.className = "about-release-notes";
+        notes.textContent = rel.notes || "Không có ghi chú chi tiết.";
+        card.append(head, notes);
+        return card;
+      }));
+      box.hidden = false;
+    } catch (err) {
+      el("about-status").textContent = String(err);
+    } finally {
+      btn.disabled = false;
+    }
+  })();
   el("remove").onclick = () => {
     if (window.confirm("Gỡ toàn bộ các model cục bộ và runtime llama.cpp khỏi máy?")) void action(async () => {
       await invoke("remove_local", { modelId: null });
@@ -3602,6 +3713,9 @@ async function bootMainApp() {
               showSession(updated);
               showState(snap, false);
               el("chat-status").textContent = finalStatus;
+            }).catch((error) => {
+              showSession(view!);
+              el("chat-status").textContent = finalStatus || String(error);
             }).finally(() => busy());
           } else {
             void invoke<Snapshot>("get_settings").then((snap) => showState(snap, false)).catch(() => {});

@@ -142,6 +142,26 @@ fn open_search(platform: &str, query: &str) -> Result<Value, String> {
     Ok(json!({"platform": platform, "query": query.trim(), "url": url, "action": "opened"}))
 }
 
+fn strip_verbatim_prefix(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_owned()
+}
+
+fn is_folder_allowed(canon: &Path, allowed: &[PathBuf]) -> bool {
+    let cand = strip_verbatim_prefix(canon).to_lowercase();
+    allowed.iter().any(|root| {
+        let resolved_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+        let mut root_str = strip_verbatim_prefix(&resolved_root).to_lowercase();
+        if cand == root_str {
+            return true;
+        }
+        if !root_str.ends_with('\\') {
+            root_str.push('\\');
+        }
+        cand.starts_with(&root_str)
+    })
+}
+
 fn open_folder(target: &str, allowed: &[PathBuf]) -> Result<Value, String> {
     let user = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
@@ -158,14 +178,14 @@ fn open_folder(target: &str, allowed: &[PathBuf]) -> Result<Value, String> {
             let canon = candidate
                 .canonicalize()
                 .map_err(|_| "Không tìm thấy thư mục được yêu cầu.")?;
-            if !allowed.iter().any(|root| canon.starts_with(root)) {
+            if !is_folder_allowed(&canon, allowed) {
                 return Err("Thư mục này chưa được cấp quyền trong Workspace.".into());
             }
-            canon
+            PathBuf::from(strip_verbatim_prefix(&canon))
         }
     };
     let _ = fs::create_dir_all(&folder);
-    open_shell_target(&folder.to_string_lossy(), "thư mục")
+    open_shell_target(&strip_verbatim_prefix(&folder), "thư mục")
 }
 
 fn send_key_chord(keys: &[u8]) {
@@ -918,6 +938,7 @@ fn volume(
                 let processes = processes();
                 let mut changed = 0;
                 let mut final_pct = 0u8;
+                let mut final_muted = false;
                 for index in 0..sessions.GetCount()? {
                     let session = sessions.GetSession(index)?;
                     let control: IAudioSessionControl2 = session.cast()?;
@@ -935,13 +956,14 @@ fn volume(
                             simple.SetMasterVolume(next_scalar, std::ptr::null())?;
                         }
                         final_pct = (next_scalar * 100.0).round() as u8;
+                        final_muted = target_mute;
                         changed += 1;
                     }
                 }
                 if changed == 0 {
                     return Ok(json!({"error": format!("Không có phiên âm thanh đang chạy của {app}.")}));
                 }
-                Ok(json!({"percent": final_pct, "muted": mute, "app": app, "sessions": changed}))
+                Ok(json!({"percent": final_pct, "muted": final_muted, "app": app, "sessions": changed}))
             } else {
                 let endpoint: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
                 let cur = endpoint.GetMasterVolumeLevelScalar()?;
@@ -1147,9 +1169,10 @@ fn query_now_playing() -> Result<Value, String> {
         if let Some(p) = procs.process(sysinfo::Pid::from_u32(pid)) {
             let exe = p.name().to_string_lossy().to_lowercase();
             if media_exes.iter().any(|m| *m == exe) {
-                if exe == "spotify.exe" && title.eq_ignore_ascii_case("Spotify Free")
-                    || title.eq_ignore_ascii_case("Spotify Premium")
-                    || title.eq_ignore_ascii_case("Spotify")
+                if exe == "spotify.exe"
+                    && (title.eq_ignore_ascii_case("Spotify Free")
+                        || title.eq_ignore_ascii_case("Spotify Premium")
+                        || title.eq_ignore_ascii_case("Spotify"))
                 {
                     media_titles.push(json!({"app": exe, "status": "paused_or_idle"}));
                 } else {
@@ -1291,4 +1314,29 @@ fn hardware() -> Result<Value, String> {
         "disks": all_disks,
         "gpus": crate::assistant::query_gpus(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_folder_allowed_handles_verbatim_prefix_case_and_subfolders() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub_folder");
+        fs::create_dir_all(&sub).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+
+        let canon_root = dir.path().canonicalize().unwrap();
+        let canon_sub = sub.canonicalize().unwrap();
+        let canon_out = outside.path().canonicalize().unwrap();
+
+        let allowed_raw = vec![dir.path().to_path_buf()];
+        assert!(is_folder_allowed(&canon_root, &allowed_raw));
+        assert!(is_folder_allowed(&canon_sub, &allowed_raw));
+        assert!(!is_folder_allowed(&canon_out, &allowed_raw));
+
+        let stripped = strip_verbatim_prefix(&canon_sub);
+        assert!(!stripped.starts_with(r"\\?\"));
+    }
 }

@@ -800,8 +800,10 @@ fn truncate_middle(text: &str, max_chars: usize) -> (String, bool) {
 }
 
 fn kill_process_tree(pid: u32) {
+    use std::os::windows::process::CommandExt;
     let _ = std::process::Command::new("taskkill.exe")
         .args(["/F", "/T", "/PID", &pid.to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
@@ -818,6 +820,7 @@ pub async fn run_command(
     if !cwd.is_dir() {
         return Err("Thư mục làm việc (cwd) không hợp lệ.".into());
     }
+    let clean_cwd = PathBuf::from(clean_display_path(&cwd));
     validate_command_safety(command, folders)?;
 
     let timeout = Duration::from_secs(timeout_secs.unwrap_or(60).clamp(1, 300));
@@ -836,7 +839,7 @@ pub async fn run_command(
             "-Command",
             &wrapped_cmd,
         ])
-        .current_dir(&cwd)
+        .current_dir(&clean_cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
