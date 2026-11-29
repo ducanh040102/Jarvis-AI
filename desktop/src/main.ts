@@ -273,6 +273,8 @@ async function bootMainApp() {
   let activeChatSuggestion: McpCatalogItem | null = null;
   const dismissedMcpSuggestions = new Set<string>();
   let pendingUpdate: UpdateCheckResult | null = null;
+  let updateInstalling = false;
+  let lastUpdateBannerText = "";
 
   function friendlyToolStepName(name: string): string {
     if (name.startsWith("mcp__")) {
@@ -1625,7 +1627,10 @@ async function bootMainApp() {
     el<HTMLButtonElement>("delete-session").disabled = sessionBusy || (!!turn && turn.workspace === workspace?.active && turn.session === view?.active);
     document.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLSelectElement | HTMLTextAreaElement>(
       "#profile :is(input, button, select, textarea)")
-      .forEach((control) => { control.disabled = !!turn || !!navigation || settingsBusy || !snapshot; });
+      .forEach((control) => { control.disabled = !!turn || !!navigation || settingsBusy || updateInstalling || !snapshot; });
+    el<HTMLButtonElement>("app-update-banner-install").disabled = updateInstalling || settingsBusy || !snapshot;
+    el<HTMLButtonElement>("app-update-banner-dismiss").disabled = updateInstalling;
+    el<HTMLButtonElement>("about-primary-btn").disabled = updateInstalling || settingsBusy || !!turn || !!navigation || !snapshot;
     if (workspaceRefresh && !navigation && !settingsBusy && workspace) {
       workspaceRefresh = false;
       changeWorkspace();
@@ -2471,6 +2476,46 @@ async function bootMainApp() {
     return `Đã cài đặt và kích hoạt model ${modelName}.`;
   }
 
+  function confirmAppUpdate(target: UpdateCheckResult): Promise<boolean> {
+    const dialog = document.getElementById("update-confirm-dialog") as HTMLDialogElement | null;
+    if (!dialog) {
+      return Promise.resolve(
+        window.confirm(`Tải và cập nhật Jarvis lên v${target.latest_version} ngay bây giờ? Ứng dụng sẽ tự khởi động lại sau khi cập nhật xong (dữ liệu và cài đặt được giữ nguyên).`),
+      );
+    }
+    const sizeText = target.size_bytes ? ` (${(target.size_bytes / 1_048_576).toFixed(1)} MB)` : "";
+    el("update-confirm-body").textContent =
+      `Tải và cài đặt Jarvis v${target.latest_version}${sizeText} ngay bây giờ? Ứng dụng sẽ tự đóng để cập nhật rồi khởi động lại (dữ liệu và cài đặt của bạn được giữ nguyên).`;
+    const notesEl = el("update-confirm-notes");
+    if (target.notes) {
+      notesEl.hidden = false;
+      notesEl.textContent = target.notes;
+    } else {
+      notesEl.hidden = true;
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (accepted: boolean) => {
+        if (settled) return;
+        settled = true;
+        okBtn.onclick = null;
+        cancelBtn.onclick = null;
+        dialog.oncancel = null;
+        if (dialog.open) dialog.close();
+        resolve(accepted);
+      };
+      const okBtn = el<HTMLButtonElement>("update-confirm-ok");
+      const cancelBtn = el<HTMLButtonElement>("update-confirm-cancel");
+      okBtn.onclick = () => finish(true);
+      cancelBtn.onclick = () => finish(false);
+      dialog.oncancel = (e) => {
+        e.preventDefault();
+        finish(false);
+      };
+      dialog.showModal();
+    });
+  }
+
   function applyUpdateResult(res: UpdateCheckResult, silent: boolean): string {
     const statusEl = el("update-status");
     const notesEl = el("update-notes");
@@ -2484,12 +2529,14 @@ async function bootMainApp() {
       pendingUpdate = res;
       const sizeText = res.size_bytes ? ` (${(res.size_bytes / 1_048_576).toFixed(1)} MB)` : "";
       const msg = `Có bản cập nhật mới Jarvis v${res.latest_version}${sizeText} — bạn đang dùng v${res.current_version}.`;
+      lastUpdateBannerText = msg;
       statusEl.textContent = msg;
       installBtn.hidden = false;
       installBtn.textContent = `Cập nhật lên v${res.latest_version}`;
       aboutPrimary.className = "about-update-cta";
       aboutPrimary.textContent = `⬇ Cập nhật lên v${res.latest_version}`;
       aboutStatus.textContent = `Phiên bản mới khả dụng: v${res.latest_version}${sizeText}`;
+      banner.classList.remove("is-error");
       bannerText.textContent = msg;
       banner.hidden = false;
       if (res.notes) {
@@ -2501,7 +2548,9 @@ async function bootMainApp() {
       return msg;
     } else {
       pendingUpdate = null;
+      lastUpdateBannerText = "";
       installBtn.hidden = true;
+      banner.classList.remove("is-error");
       banner.hidden = true;
       notesEl.hidden = true;
       aboutPrimary.className = "secondary";
@@ -2517,23 +2566,57 @@ async function bootMainApp() {
     }
   }
 
-  async function runInstallUpdate() {
+  async function runInstallUpdate(): Promise<string> {
+    if (updateInstalling) return "";
     if (!pendingUpdate?.download_url) return "Chưa có bản cập nhật nào để cài đặt.";
     const target = pendingUpdate;
-    if (!window.confirm(`Tải và cập nhật Jarvis lên v${target.latest_version} ngay bây giờ? Ứng dụng sẽ tự khởi động lại sau khi cập nhật xong (dữ liệu và cài đặt được giữ nguyên).`)) {
-      return "";
-    }
+    const confirmed = await confirmAppUpdate(target);
+    if (!confirmed) return "";
+
+    updateInstalling = true;
+    const banner = el("app-update-banner");
+    const bannerText = el("app-update-banner-text");
+    const bannerBtn = el<HTMLButtonElement>("app-update-banner-install");
+    const installBtn = el<HTMLButtonElement>("install-update-btn");
+    const aboutPrimary = el<HTMLButtonElement>("about-primary-btn");
+    banner.classList.remove("is-error");
+    bannerBtn.textContent = "Đang cập nhật…";
+    installBtn.textContent = "Đang cập nhật…";
+    aboutPrimary.textContent = "Đang cập nhật…";
+    busy();
+
     const progress = new Channel<string>();
-    progress.onmessage = (text) => {
+    const syncProgress = (text: string) => {
       el("update-status").textContent = text;
       el("about-status").textContent = text;
-      el("app-update-banner-text").textContent = text;
+      bannerText.textContent = text;
     };
-    return await invoke<string>("install_app_update", {
-      downloadUrl: target.download_url,
-      sha256: target.sha256 ?? null,
-      progress,
-    });
+    progress.onmessage = syncProgress;
+    syncProgress("Đang chuẩn bị tải bản cập nhật…");
+
+    try {
+      const result = await invoke<string>("install_app_update", {
+        downloadUrl: target.download_url,
+        sha256: target.sha256 ?? null,
+        progress,
+      });
+      syncProgress(result);
+      return result;
+    } catch (error) {
+      const errMsg = String(error);
+      banner.classList.add("is-error");
+      bannerText.textContent = lastUpdateBannerText
+        ? `${lastUpdateBannerText} (Lỗi: ${errMsg})`
+        : `Cập nhật thất bại: ${errMsg}`;
+      el("update-status").textContent = errMsg;
+      el("about-status").textContent = errMsg;
+      bannerBtn.textContent = "Thử lại";
+      installBtn.textContent = `Cập nhật lên v${target.latest_version}`;
+      aboutPrimary.textContent = `⬇ Cập nhật lên v${target.latest_version}`;
+      updateInstalling = false;
+      busy();
+      return errMsg;
+    }
   }
 
   function bindHotkeyRecorder(node: HTMLInputElement) {
@@ -3115,7 +3198,13 @@ async function bootMainApp() {
     return applyUpdateResult(res, false);
   }, "update-status");
   el("install-update-btn").onclick = () => void action(() => runInstallUpdate(), "update-status");
-  el("app-update-banner-install").onclick = () => void action(() => runInstallUpdate(), "chat-status");
+  el("app-update-banner-install").onclick = () => {
+    if (turn) {
+      el("chat-status").textContent = "Hãy đợi Jarvis trả lời xong hoặc bấm “Dừng ngay” trước khi cập nhật.";
+      return;
+    }
+    void action(() => runInstallUpdate(), "chat-status");
+  };
   el("app-update-banner-dismiss").onclick = () => {
     el("app-update-banner").hidden = true;
   };

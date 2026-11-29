@@ -17,9 +17,10 @@ use tauri::ipc::Channel;
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_UPDATE_URL: &str =
     "https://api.github.com/repos/ducanh040102/Jarvis-AI/releases/latest";
+pub const FALLBACK_UPDATE_URL: &str =
+    "https://github.com/ducanh040102/Jarvis-AI/releases/latest/download/latest.json";
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct UpdateCheckResult {
@@ -82,6 +83,20 @@ fn extract_sha256_from_text(text: &str) -> Option<String> {
     None
 }
 
+fn extract_asset_sha256(asset: &Value) -> Option<String> {
+    let raw = asset.get("digest").and_then(Value::as_str)?.trim();
+    let hex = raw
+        .strip_prefix("sha256:")
+        .or_else(|| raw.strip_prefix("SHA256:"))
+        .unwrap_or(raw)
+        .trim();
+    if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
 pub fn parse_update_manifest(current_version: &str, val: &Value) -> Outcome<UpdateCheckResult> {
     // Format 1: GitHub Releases API (/releases/latest)
     if let Some(tag) = val.get("tag_name").and_then(Value::as_str) {
@@ -98,9 +113,9 @@ pub fn parse_update_manifest(current_version: &str, val: &Value) -> Outcome<Upda
             .unwrap_or("")
             .trim()
             .to_owned();
-        let sha256 = extract_sha256_from_text(&notes);
+        let mut sha256 = extract_sha256_from_text(&notes);
 
-        let mut picked: Option<(String, String, Option<u64>)> = None;
+        let mut picked: Option<(String, String, Option<u64>, Option<String>)> = None;
         if let Some(assets) = val.get("assets").and_then(Value::as_array) {
             // Prefer NSIS *-setup.exe installer first, then any .exe asset
             for prefer_setup in [true, false] {
@@ -126,7 +141,12 @@ pub fn parse_update_manifest(current_version: &str, val: &Value) -> Outcome<Upda
                         .trim();
                     if !dl.is_empty() && validate_update_url(dl).is_ok() {
                         let size = asset.get("size").and_then(Value::as_u64);
-                        picked = Some((dl.to_owned(), name.to_owned(), size));
+                        picked = Some((
+                            dl.to_owned(),
+                            name.to_owned(),
+                            size,
+                            extract_asset_sha256(asset),
+                        ));
                         break;
                     }
                 }
@@ -136,7 +156,10 @@ pub fn parse_update_manifest(current_version: &str, val: &Value) -> Outcome<Upda
             }
         }
 
-        let (download_url, asset_name, size_bytes) = picked.unwrap_or_default();
+        let (download_url, asset_name, size_bytes, asset_sha) = picked.unwrap_or_default();
+        if sha256.is_none() {
+            sha256 = asset_sha;
+        }
         let has_update = is_newer_version(current_version, &latest_clean) && !download_url.is_empty();
         return Ok(UpdateCheckResult {
             current_version: current_version.to_owned(),
@@ -213,17 +236,14 @@ pub fn parse_update_manifest(current_version: &str, val: &Value) -> Outcome<Upda
     Err("Dữ liệu phản hồi cập nhật không đúng định dạng (GitHub Releases hoặc latest.json).".into())
 }
 
-pub async fn check_for_update(
-    client: &Client,
-    custom_endpoint: &str,
-) -> Outcome<UpdateCheckResult> {
-    let endpoint = if custom_endpoint.trim().is_empty() {
-        DEFAULT_UPDATE_URL
-    } else {
-        custom_endpoint.trim()
-    };
-    let url = validate_update_url(endpoint)?;
+pub fn parse_update_json_str(current_version: &str, raw: &str) -> Outcome<UpdateCheckResult> {
+    let clean = raw.trim_start_matches('\u{feff}').trim();
+    let val: Value = serde_json::from_str(clean)
+        .map_err(|e| format!("Phản hồi từ máy chủ cập nhật không phải JSON hợp lệ: {e}"))?;
+    parse_update_manifest(current_version, &val)
+}
 
+async fn fetch_update_endpoint(client: &Client, url: Url) -> Result<UpdateCheckResult, (Option<u16>, String)> {
     let resp = client
         .get(url)
         .header("User-Agent", format!("Jarvis-Desktop/{CURRENT_VERSION}"))
@@ -231,7 +251,7 @@ pub async fn check_for_update(
         .timeout(Duration::from_secs(15))
         .send()
         .await
-        .map_err(|e| format!("Không thể kết nối máy chủ cập nhật: {e}"))?;
+        .map_err(|e| (None, format!("Không thể kết nối máy chủ cập nhật: {e}")))?;
 
     let status = resp.status();
     if status.as_u16() == 404 {
@@ -248,14 +268,44 @@ pub async fn check_for_update(
         });
     }
     if !status.is_success() {
-        return Err(format!("Máy chủ cập nhật trả về mã lỗi HTTP {status}."));
+        return Err((
+            Some(status.as_u16()),
+            format!("Máy chủ cập nhật trả về mã lỗi HTTP {status}."),
+        ));
     }
 
-    let val: Value = resp
-        .json()
+    let body = resp
+        .text()
         .await
-        .map_err(|e| format!("Phản hồi từ máy chủ cập nhật không phải JSON hợp lệ: {e}"))?;
-    parse_update_manifest(CURRENT_VERSION, &val)
+        .map_err(|e| (None, format!("Không đọc được phản hồi từ máy chủ cập nhật: {e}")))?;
+    parse_update_json_str(CURRENT_VERSION, &body).map_err(|e| (None, e))
+}
+
+pub async fn check_for_update(
+    client: &Client,
+    custom_endpoint: &str,
+) -> Outcome<UpdateCheckResult> {
+    let using_default = custom_endpoint.trim().is_empty();
+    let endpoint = if using_default {
+        DEFAULT_UPDATE_URL
+    } else {
+        custom_endpoint.trim()
+    };
+    let url = validate_update_url(endpoint)?;
+
+    match fetch_update_endpoint(client, url).await {
+        Ok(res) => Ok(res),
+        Err((code, err)) => {
+            if using_default && matches!(code, Some(403 | 429) | None) {
+                if let Ok(fallback_url) = validate_update_url(FALLBACK_UPDATE_URL) {
+                    if let Ok(res) = fetch_update_endpoint(client, fallback_url).await {
+                        return Ok(res);
+                    }
+                }
+            }
+            Err(err)
+        }
+    }
 }
 
 pub async fn download_update_installer(
@@ -270,8 +320,9 @@ pub async fn download_update_installer(
     let dest = updates_dir.join("Jarvis-update-setup.exe");
 
     let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(10))
         .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(60))
+        .read_timeout(Duration::from_secs(120))
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -427,30 +478,176 @@ pub async fn fetch_recent_releases(client: &Client) -> Vec<RecentRelease> {
     }
 }
 
+fn ps_single_quote(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+pub fn is_dev_build_exe(exe_path: &Path) -> bool {
+    let parts: Vec<String> = exe_path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    parts.windows(2).any(|w| {
+        w[0] == "target" && matches!(w[1].as_str(), "debug" | "release")
+    })
+}
+
+pub fn detect_install_dir(current_exe: &Path) -> Option<PathBuf> {
+    if current_exe.as_os_str().is_empty() || is_dev_build_exe(current_exe) {
+        return None;
+    }
+    current_exe
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+}
+
+pub fn build_update_trampoline_script(
+    pid: u32,
+    installer_path: &Path,
+    install_dir: Option<&Path>,
+    current_exe: &Path,
+    log_path: &Path,
+) -> String {
+    let installer_q = ps_single_quote(&installer_path.to_string_lossy());
+    let install_dir_q = ps_single_quote(
+        &install_dir
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    );
+    let exe_q = ps_single_quote(&current_exe.to_string_lossy());
+    let log_q = ps_single_quote(&log_path.to_string_lossy());
+
+    format!(
+        "$ErrorActionPreference = 'Continue'\r\n\
+$TargetPid = {pid}\r\n\
+$InstallerPath = '{installer_q}'\r\n\
+$InstallDir = '{install_dir_q}'\r\n\
+$CurrentExe = '{exe_q}'\r\n\
+$LogPath = '{log_q}'\r\n\
+function Write-Log([string]$msg) {{\r\n\
+  try {{\r\n\
+    $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff'\r\n\
+    Add-Content -Path $LogPath -Value \"[$ts] $msg\" -Encoding UTF8\r\n\
+  }} catch {{}}\r\n\
+}}\r\n\
+Set-Content -Path $LogPath -Value '' -Encoding UTF8 -ErrorAction SilentlyContinue\r\n\
+Write-Log \"Updater trampoline started (PID=$TargetPid)\"\r\n\
+$p = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue\r\n\
+if ($p) {{\r\n\
+  if (-not $p.WaitForExit(15000)) {{\r\n\
+    Write-Log \"Process $TargetPid did not exit within 15s; forcing stop.\"\r\n\
+    Stop-Process -Id $TargetPid -Force -ErrorAction SilentlyContinue\r\n\
+    Start-Sleep -Milliseconds 600\r\n\
+  }}\r\n\
+}}\r\n\
+Start-Sleep -Milliseconds 500\r\n\
+$targetDir = $InstallDir.Trim().Trim('\"').TrimEnd('\\')\r\n\
+if (-not $targetDir) {{\r\n\
+  try {{\r\n\
+    $reg = Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Jarvis' -ErrorAction SilentlyContinue\r\n\
+    if ($reg -and $reg.InstallLocation) {{\r\n\
+      $targetDir = ([string]$reg.InstallLocation).Trim().Trim('\"').TrimEnd('\\')\r\n\
+    }}\r\n\
+  }} catch {{}}\r\n\
+}}\r\n\
+if (-not $targetDir) {{\r\n\
+  $targetDir = Join-Path $env:LOCALAPPDATA 'Jarvis'\r\n\
+}}\r\n\
+for ($i = 0; $i -lt 10; $i++) {{\r\n\
+  $locks = @(Get-Process -Name 'jarvis-desktop' -ErrorAction SilentlyContinue | Where-Object {{\r\n\
+    $_.Path -and $_.Path.StartsWith($targetDir, [System.StringComparison]::OrdinalIgnoreCase)\r\n\
+  }})\r\n\
+  if ($locks.Count -eq 0) {{ break }}\r\n\
+  if ($i -ge 5) {{\r\n\
+    Write-Log \"Stopping remaining jarvis-desktop process in $targetDir\"\r\n\
+    $locks | ForEach-Object {{ Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }}\r\n\
+  }}\r\n\
+  Start-Sleep -Milliseconds 400\r\n\
+}}\r\n\
+$exitCode = -1\r\n\
+try {{\r\n\
+  $psi = New-Object System.Diagnostics.ProcessStartInfo\r\n\
+  $psi.FileName = $InstallerPath\r\n\
+  $psi.Arguments = if ($targetDir) {{ \"/S /D=$targetDir\" }} else {{ '/S' }}\r\n\
+  $psi.UseShellExecute = $false\r\n\
+  $psi.CreateNoWindow = $true\r\n\
+  Write-Log \"Running installer: $($psi.FileName) $($psi.Arguments)\"\r\n\
+  $proc = [System.Diagnostics.Process]::Start($psi)\r\n\
+  if ($proc) {{\r\n\
+    $proc.WaitForExit()\r\n\
+    $exitCode = $proc.ExitCode\r\n\
+  }}\r\n\
+  Write-Log \"Silent installer exited with code $exitCode\"\r\n\
+}} catch {{\r\n\
+  Write-Log \"Silent installer launch error: $_\"\r\n\
+}}\r\n\
+if ($exitCode -ne 0) {{\r\n\
+  Write-Log \"Silent install failed (code=$exitCode); falling back to interactive installer.\"\r\n\
+  try {{\r\n\
+    $fb = Start-Process -FilePath $InstallerPath -PassThru -Wait\r\n\
+    if ($fb) {{ Write-Log \"Interactive installer exited with code $($fb.ExitCode)\" }}\r\n\
+  }} catch {{\r\n\
+    Write-Log \"Interactive installer fallback failed: $_\"\r\n\
+  }}\r\n\
+}}\r\n\
+Start-Sleep -Milliseconds 600\r\n\
+$candidates = @()\r\n\
+if ($targetDir) {{ $candidates += (Join-Path $targetDir 'jarvis-desktop.exe') }}\r\n\
+if ($CurrentExe) {{ $candidates += $CurrentExe }}\r\n\
+$candidates += (Join-Path $env:LOCALAPPDATA 'Jarvis\\jarvis-desktop.exe')\r\n\
+foreach ($exe in ($candidates | Select-Object -Unique)) {{\r\n\
+  if ($exe -and (Test-Path $exe)) {{\r\n\
+    Write-Log \"Relaunching Jarvis: $exe\"\r\n\
+    Start-Process -FilePath $exe\r\n\
+    break\r\n\
+  }}\r\n\
+}}\r\n"
+    )
+}
+
 pub fn launch_silent_installer_and_relaunch(installer_path: &Path) -> Outcome<()> {
     let pid = std::process::id();
     let current_exe = std::env::current_exe().unwrap_or_default();
-    let installer_escaped = installer_path.to_string_lossy().replace('\'', "''");
-    let exe_escaped = current_exe.to_string_lossy().replace('\'', "''");
+    let install_dir = detect_install_dir(&current_exe);
+    let updates_dir = installer_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    fs::create_dir_all(&updates_dir).map_err(|e| format!("Không tạo được thư mục cập nhật: {e}"))?;
 
-    // Detached trampoline: wait for current Jarvis process to exit -> run NSIS /S silently -> relaunch updated app
-    let script = format!(
-        "$p = Get-Process -Id {pid} -ErrorAction SilentlyContinue; \
-         if ($p) {{ $p.WaitForExit(15000) | Out-Null }}; \
-         Start-Sleep -Milliseconds 400; \
-         Start-Process -FilePath '{installer_escaped}' -ArgumentList '/S' -Wait; \
-         Start-Sleep -Milliseconds 600; \
-         $installed = Join-Path $env:LOCALAPPDATA 'Jarvis\\jarvis-desktop.exe'; \
-         if (Test-Path $installed) {{ Start-Process -FilePath $installed }} \
-         elseif ('{exe_escaped}' -and (Test-Path '{exe_escaped}')) {{ Start-Process -FilePath '{exe_escaped}' }}"
+    let script_path = updates_dir.join("apply-update.ps1");
+    let log_path = updates_dir.join("updater.log");
+    let script = build_update_trampoline_script(
+        pid,
+        installer_path,
+        install_dir.as_deref(),
+        &current_exe,
+        &log_path,
     );
 
+    let mut file = fs::File::create(&script_path)
+        .map_err(|e| format!("Không tạo được script cập nhật: {e}"))?;
+    // Write UTF-8 BOM so Windows PowerShell 5.1 reads Unicode paths correctly.
+    file.write_all(b"\xEF\xBB\xBF")
+        .and_then(|_| file.write_all(script.as_bytes()))
+        .and_then(|_| file.flush())
+        .map_err(|e| format!("Không ghi được script cập nhật: {e}"))?;
+
     Command::new("powershell")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            script_path.to_string_lossy().as_ref(),
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("Không khởi chạy được trình cập nhật: {e}"))?;
 

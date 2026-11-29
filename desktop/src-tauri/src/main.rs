@@ -897,7 +897,7 @@ async fn install_app_update(
     .await?;
     let _ = progress.send("Đang áp dụng bản cập nhật và khởi động lại Jarvis…".into());
     state.local.stop();
-    state.voice.stop_daemons();
+    state.voice.stop_all();
     state.mcp.stop_all();
     updater::launch_silent_installer_and_relaunch(&installer)?;
     let app_handle = app.clone();
@@ -2878,11 +2878,19 @@ async fn execute_chat_turn_inner(
     let mut messages = vec![json!({"role": "system", "content": instructions})];
     messages.extend(history);
     let mut saved = messages.len();
-    let user_message = json!({"role": "user", "content": prompt.trim()});
+    let user_message = json!({
+        "role": "user",
+        "content": prompt.trim(),
+        "_jarvis_time": time_ctx,
+    });
     let user_index = messages.len();
     messages.push(match document {
-        Some(document) => json!({"role": "user", "content": format!("[Thời gian hiện tại: {time_ctx}]\n\n{}\n\nTài liệu đính kèm:\n{document}", prompt.trim())}),
-        None => json!({"role": "user", "content": format!("[Thời gian hiện tại: {time_ctx}]\n\n{}", prompt.trim())}),
+        Some(document) => json!({
+            "role": "user",
+            "content": format!("{}\n\nTài liệu đính kèm:\n{document}", prompt.trim()),
+            "_jarvis_time": time_ctx,
+        }),
+        None => user_message.clone(),
     });
     let mut tools = schemas(&settings, &config);
     tools.extend(state.mcp.workspace_tool_schemas(&config.mcp_servers));
@@ -5822,6 +5830,50 @@ mod tests {
         assert!(parsed_custom.has_update);
         assert_eq!(parsed_custom.latest_version, "0.1.5");
         assert_eq!(parsed_custom.notes, "Hotfix");
+
+        let digest_sha = "b".repeat(64);
+        let gh_digest = json!({
+            "tag_name": "v0.2.1",
+            "body": "Không có SHA trong ghi chú",
+            "assets": [
+                {
+                    "name": "Jarvis_0.2.1_x64-setup.exe",
+                    "browser_download_url": "https://github.com/ducanh040102/Jarvis-AI/releases/download/v0.2.1/Jarvis_0.2.1_x64-setup.exe",
+                    "digest": format!("sha256:{digest_sha}"),
+                    "size": 4600000
+                }
+            ]
+        });
+        let parsed_digest = updater::parse_update_manifest("0.2.0", &gh_digest).unwrap();
+        assert!(parsed_digest.has_update);
+        assert_eq!(parsed_digest.sha256.as_deref(), Some(digest_sha.as_str()));
+
+        let bom_raw = "\u{feff}{\"version\":\"0.3.0\",\"url\":\"https://example.com/Jarvis_0.3.0_x64-setup.exe\"}";
+        let parsed_bom = updater::parse_update_json_str("0.2.0", bom_raw).unwrap();
+        assert!(parsed_bom.has_update);
+        assert_eq!(parsed_bom.latest_version, "0.3.0");
+
+        assert!(updater::is_dev_build_exe(Path::new(r"D:\Projects\Jarvis-AI\desktop\src-tauri\target\debug\jarvis-desktop.exe")));
+        assert!(!updater::is_dev_build_exe(Path::new(r"D:\Games\Jarvis\jarvis-desktop.exe")));
+        assert_eq!(
+            updater::detect_install_dir(Path::new(r"D:\Games\Jarvis\jarvis-desktop.exe")),
+            Some(PathBuf::from(r"D:\Games\Jarvis"))
+        );
+        assert_eq!(
+            updater::detect_install_dir(Path::new(r"D:\Projects\Jarvis-AI\desktop\src-tauri\target\release\jarvis-desktop.exe")),
+            None
+        );
+
+        let script = updater::build_update_trampoline_script(
+            1234,
+            Path::new(r"C:\Users\Test User\AppData\Local\Jarvis\updates\Jarvis-update-setup.exe"),
+            Some(Path::new(r"D:\Games\Jarvis")),
+            Path::new(r"D:\Games\Jarvis\jarvis-desktop.exe"),
+            Path::new(r"C:\Users\Test User\AppData\Local\Jarvis\updates\updater.log"),
+        );
+        assert!(script.contains("/S /D=$targetDir"));
+        assert!(script.contains(r"D:\Games\Jarvis"));
+        assert!(script.contains("1234"));
     }
 
     #[test]
