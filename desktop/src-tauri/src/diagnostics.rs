@@ -187,9 +187,11 @@ pub fn build_diagnostic_report(ctx: &DiagnosticContext<'_>) -> Outcome<String> {
     let llama_runtime_ok = local_folder.join("runtime/llama-server.exe").is_file();
 
     let voice_pack = voice::load_pack(ctx.root);
+    let voice_summary = voice::voice_pack_summary(ctx.root, ctx.voice_settings);
     let piper_status = voice::piper_standalone_status(ctx.root);
     let whisper_vulkan = voice::is_whisper_vulkan_ready(ctx.root);
-    let oww_ready = voice::resolve_oww_dir(ctx.root).is_some();
+    let oww_files = voice::resolve_oww_dir(ctx.root).is_some();
+    let oww_runnable = voice::is_oww_runnable(ctx.root);
     let stt_models = voice::list_local_stt_models(ctx.root);
     let devices = voice::list_devices();
     let mcp_runtimes = mcp::detect_runtimes();
@@ -304,12 +306,8 @@ pub fn build_diagnostic_report(ctx: &DiagnosticContext<'_>) -> Outcome<String> {
     ));
     out.push_str(&format!(
         "Python TTS Pack  : python={} · VieNeu={}\n",
-        voice_pack
-            .as_ref()
-            .is_some_and(|p| p.python_exe.as_ref().is_some_and(|e| e.is_file())),
-        voice_pack
-            .as_ref()
-            .is_some_and(|p| p.vieneu_onnx_dir.is_some())
+        voice_summary.python_tts_ready,
+        voice_summary.vieneu_ready
     ));
     out.push_str(&format!(
         "Cloud TTS        : URL={} · Model={} · Voice={} · Khóa riêng={}\n",
@@ -319,8 +317,8 @@ pub fn build_diagnostic_report(ctx: &DiagnosticContext<'_>) -> Outcome<String> {
         if ctx.has_tts_key { "Có" } else { "Dùng khóa chính/Không" }
     ));
     out.push_str(&format!(
-        "Wake Word        : bật={} · engine={} · openWakeWord ONNX={}\n",
-        ctx.voice_settings.wake_word, ctx.voice_settings.wake_engine, oww_ready
+        "Wake Word        : bật={} · engine={} · openWakeWord ONNX (files={}, runnable={})\n",
+        ctx.voice_settings.wake_word, ctx.voice_settings.wake_engine, oww_files, oww_runnable
     ));
     out.push_str(&format!(
         "Thiết bị âm thanh: {} mic, {} loa · Cảnh báo phím tắt: {}\n",

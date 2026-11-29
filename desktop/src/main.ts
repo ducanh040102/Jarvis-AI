@@ -15,6 +15,19 @@ interface VoiceSettings {
 interface PiperStandaloneStatus {
   has_exe: boolean; has_vi: boolean; has_en: boolean;
 }
+interface VoiceComponentView {
+  id: string; group: string; name: string; subtitle: string; description: string;
+  size_label: string; disk_bytes?: number | null; filename: string;
+  installed: boolean; active: boolean; removable: boolean; note: string;
+  path?: string | null;
+}
+interface VoicePackSummary {
+  stt_ready: boolean; stt_runtime: string; active_stt_model: string;
+  python_tts_ready: boolean; vieneu_ready: boolean;
+  piper_vi_ready: boolean; piper_en_ready: boolean;
+  oww_models_ready: boolean; oww_runnable: boolean;
+  imported_source?: string | null; total_managed_bytes: number;
+}
 interface AudioDevices {
   mics: string[]; speakers: string[]; vi_voices: string[]; en_voices: string[];
 }
@@ -89,6 +102,20 @@ interface LocalModelView {
   id: string; name: string; family: string; size_label: string; vram_hint: string;
   quality_score: number; speed_score: number; description: string;
   installed: boolean; active: boolean;
+  path?: string | null; disk_bytes?: number | null;
+}
+interface ResourceFolderInfo {
+  id: string; label: string; path: string; exists: boolean; size_bytes: number;
+}
+interface DownloadedResourceItem {
+  id: string; category: string; name: string; detail: string;
+  path: string; is_dir: boolean; size_bytes: number;
+  active: boolean; managed: boolean; removable: boolean;
+  remove_kind: string; remove_target: string;
+}
+interface DownloadedResourcesOverview {
+  root_dir: string; total_managed_bytes: number; total_items: number;
+  folders: ResourceFolderInfo[]; items: DownloadedResourceItem[];
 }
 interface RecentRelease {
   tag: string; name: string; published_at: string; notes: string; url: string;
@@ -111,6 +138,7 @@ interface Snapshot {
   local_models: LocalModelView[];
   voice_ready: boolean; piper_status: PiperStandaloneStatus; whisper_vulkan_ready: boolean;
   oww_ready: boolean; stt_models: string[];
+  voice_summary: VoicePackSummary; voice_components: VoiceComponentView[];
   autostart: boolean; hotkey_warning?: string | null; devices: AudioDevices;
   memories: MemoryItem[]; usage: UsageSummary; mcp_servers: McpServerView[];
   app_version: string;
@@ -275,6 +303,8 @@ async function bootMainApp() {
   let pendingUpdate: UpdateCheckResult | null = null;
   let updateInstalling = false;
   let lastUpdateBannerText = "";
+  let downloadedOverview: DownloadedResourcesOverview | null = null;
+  let activeDownloadsFilter = "all";
 
   function friendlyToolStepName(name: string): string {
     if (name.startsWith("mcp__")) {
@@ -991,10 +1021,11 @@ async function bootMainApp() {
     document.querySelectorAll<HTMLElement>("#settings [data-tab]").forEach((panel) => {
       panel.hidden = panel.dataset.tab !== tabName;
     });
-    el("settings-save-bar").hidden = tabName === "about";
+    el("settings-save-bar").hidden = tabName === "about" || tabName === "downloads";
     const mainEl = document.querySelector("main");
     if (mainEl) mainEl.scrollTop = 0;
     if (tabName === "memory") void refreshUsageAnalytics();
+    if (tabName === "downloads") void refreshDownloadedResources();
   }
 
   function openSettingsAt(tabName: string) {
@@ -1006,24 +1037,41 @@ async function bootMainApp() {
     const box = document.getElementById("status-badges");
     if (!box || !snapshot) return;
     const v = snapshot.settings.voice;
-    const sttLabel = v.stt_provider === "cloud" && !snapshot.settings.local_only
+    const sum = snapshot.voice_summary;
+    const cloudSttSelected = v.stt_provider === "cloud" && !snapshot.settings.local_only;
+    const sttActive = cloudSttSelected
+      ? (snapshot.has_stt_key || (snapshot.has_key && !v.stt_cloud_url)) || !!sum?.stt_ready
+      : !!sum?.stt_ready;
+    const sttLabel = cloudSttSelected
       ? "STT: Cloud"
-      : snapshot.whisper_vulkan_ready && v.stt_backend !== "cpu"
-        ? "STT: Vulkan GPU"
-        : "STT: Local";
-    const ttsReady = snapshot.piper_status?.has_vi || snapshot.voice_ready || v.tts_provider === "cloud";
+      : !sum?.stt_ready
+        ? "STT: Chưa cài"
+        : sum.stt_runtime === "vulkan" && v.stt_backend !== "cpu"
+          ? "STT: Vulkan GPU"
+          : "STT: CPU";
+
+    const cloudTtsReady = v.tts_provider === "cloud" && !snapshot.settings.local_only;
+    const ttsReady = !!sum?.vieneu_ready || !!sum?.piper_vi_ready || cloudTtsReady;
     const ttsTag = v.tts_provider === "cloud"
       ? "Cloud"
-      : snapshot.piper_status?.has_vi
-        ? "Piper"
-        : snapshot.voice_ready
-          ? "Local"
-          : "SAPI";
+      : v.tts_provider === "sapi"
+        ? "SAPI"
+        : v.tts_provider === "local_python"
+          ? (sum?.vieneu_ready ? "VieNeu" : sum?.python_tts_ready ? "Python" : "Chưa cài")
+          : v.tts_provider === "piper_standalone"
+            ? (sum?.piper_vi_ready ? "Piper" : "Chưa cài")
+            : sum?.vieneu_ready
+              ? "VieNeu"
+              : sum?.piper_vi_ready
+                ? "Piper"
+                : cloudTtsReady
+                  ? "Cloud"
+                  : "SAPI";
     const ttsLabel = `TTS: ${ttsTag}`;
     const wakeActive = v.wake_word;
     const wakeEngineTag = v.wake_engine === "whisper"
       ? "Whisper"
-      : (snapshot.oww_ready ? "OWW" : "Whisper");
+      : (sum?.oww_runnable ? "OWW" : "Whisper");
     const wakeLabel = wakeActive ? `Wake: ${wakeEngineTag}` : "Wake: Tắt";
     const mcpCount = wsMcpSelected.size;
     const mcpLabel = `MCP: ${mcpCount}`;
@@ -1039,7 +1087,7 @@ async function bootMainApp() {
     };
 
     box.replaceChildren(
-      mkPill(sttLabel, v.stt_provider === "cloud" || snapshot.whisper_vulkan_ready, "voice", "Mở cài đặt nguồn nhận dạng giọng nói (STT)"),
+      mkPill(sttLabel, sttActive, "voice", "Mở cài đặt nguồn nhận dạng giọng nói (STT)"),
       mkPill(ttsLabel, ttsReady, "voice", "Mở cài đặt giọng đọc phản hồi tiếng Việt (TTS)"),
       mkPill(wakeLabel, wakeActive, "voice", "Mở cài đặt từ đánh thức rảnh tay"),
       mkPill(mcpLabel, mcpCount > 0, mcpCount > 0 ? "workspace" : "mcp", "Mở cài đặt MCP Servers"),
@@ -1467,6 +1515,471 @@ async function bootMainApp() {
     return `${val.toFixed(2).replace(".", ",")}x`;
   }
 
+  function formatBytes(bytes?: number | null, showZero = false): string {
+    if (bytes == null || bytes <= 0) return showZero ? "0 MB" : "";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+    const mb = bytes / (1024 * 1024);
+    if (mb >= 1024) return `${(mb / 1024).toFixed(2).replace(".", ",")} GB`;
+    return `${mb.toFixed(1).replace(".", ",")} MB`;
+  }
+
+  async function revealInExplorer(path: string, statusId = "downloads-status") {
+    try {
+      await invoke("open_in_explorer", { path });
+    } catch (error) {
+      el(statusId).textContent = String(error);
+    }
+  }
+
+  async function openManagedFolder(folderId: string, statusId: string) {
+    try {
+      const overview = downloadedOverview ?? await invoke<DownloadedResourcesOverview>("get_downloaded_resources");
+      downloadedOverview = overview;
+      const folder = overview.folders.find((f) => f.id === folderId);
+      const target = folder?.path || overview.root_dir;
+      await invoke("open_in_explorer", { path: target });
+    } catch (error) {
+      el(statusId).textContent = String(error);
+    }
+  }
+
+  function downloadCategoryLabel(category: string): string {
+    switch (category) {
+      case "llm_model": return "Model AI cục bộ";
+      case "llm_runtime": return "Runtime AI cục bộ";
+      case "stt_runtime": return "Runtime STT";
+      case "stt_model": return "Model nhận diện giọng";
+      case "tts": return "Giọng đọc (TTS)";
+      case "wake": return "Từ đánh thức";
+      case "update": return "Bản cập nhật";
+      default: return category;
+    }
+  }
+
+  function matchesDownloadsFilter(category: string, filter: string): boolean {
+    if (filter === "all") return true;
+    if (filter === "llm") return category === "llm_model" || category === "llm_runtime";
+    if (filter === "stt") return category === "stt_runtime" || category === "stt_model";
+    return category === filter;
+  }
+
+  function renderDownloadedResources() {
+    const data = downloadedOverview;
+    if (!data) return;
+    el("downloads-root-path").textContent = data.root_dir;
+    el("downloads-total-size").textContent = formatBytes(data.total_managed_bytes, true);
+    el("downloads-item-count").textContent = `${data.total_items} mục`;
+
+    const folderBar = el("downloads-folder-buttons");
+    folderBar.replaceChildren(...data.folders.map((folder) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "secondary";
+      const sizeStr = folder.size_bytes > 0 ? ` (${formatBytes(folder.size_bytes)})` : "";
+      btn.textContent = `${folder.label}${sizeStr}`;
+      btn.title = folder.path;
+      btn.onclick = () => void revealInExplorer(folder.path, "downloads-status");
+      return btn;
+    }));
+
+    document.querySelectorAll<HTMLButtonElement>("#downloads-filters .downloads-filter-btn").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String((btn.dataset.dlFilter || "all") === activeDownloadsFilter));
+    });
+
+    const filtered = data.items.filter((item) => matchesDownloadsFilter(item.category, activeDownloadsFilter));
+    const list = el("downloads-list");
+    if (!filtered.length) {
+      const emptyCard = document.createElement("div");
+      emptyCard.className = "downloads-empty-card";
+      const msg = document.createElement("p");
+      msg.className = "hint";
+      msg.textContent = data.items.length === 0
+        ? "Chưa có model AI hay gói giọng nói nào được tải về máy. Bạn có thể tải từ tab “Chung & AI” hoặc “Giọng nói”."
+        : "Không có tài nguyên nào thuộc nhóm đã chọn.";
+      emptyCard.append(msg);
+      if (data.items.length === 0) {
+        const navActions = document.createElement("div");
+        navActions.className = "actions";
+        const goAiBtn = document.createElement("button");
+        goAiBtn.type = "button";
+        goAiBtn.className = "secondary";
+        goAiBtn.textContent = "Đi tới Chung & AI";
+        goAiBtn.onclick = () => setSettingsTab("general");
+        const goVoiceBtn = document.createElement("button");
+        goVoiceBtn.type = "button";
+        goVoiceBtn.className = "secondary";
+        goVoiceBtn.textContent = "Đi tới Giọng nói";
+        goVoiceBtn.onclick = () => setSettingsTab("voice");
+        navActions.append(goAiBtn, goVoiceBtn);
+        emptyCard.append(navActions);
+      }
+      list.replaceChildren(emptyCard);
+      return;
+    }
+
+    const lockEdits = settingsBusy || !!turn || !!navigation || updateInstalling || !snapshot;
+    list.replaceChildren(...filtered.map((item) => {
+      const card = document.createElement("article");
+      card.className = `download-item-card${item.active ? " active" : ""}`;
+
+      const head = document.createElement("div");
+      head.className = "download-item-head";
+
+      const left = document.createElement("div");
+      const titleRow = document.createElement("div");
+      titleRow.className = "download-item-title-row";
+      const title = document.createElement("strong");
+      title.textContent = item.name;
+      const catBadge = document.createElement("span");
+      catBadge.className = "mem-badge";
+      catBadge.textContent = downloadCategoryLabel(item.category);
+      titleRow.append(title, catBadge);
+
+      const meta = document.createElement("div");
+      meta.className = "download-item-meta";
+      meta.textContent = item.detail;
+      left.append(titleRow, meta);
+
+      const badges = document.createElement("div");
+      badges.className = "download-item-badges";
+      const sizeTag = document.createElement("span");
+      sizeTag.className = "download-size-tag";
+      sizeTag.textContent = formatBytes(item.size_bytes, true);
+      const stateBadge = document.createElement("span");
+      stateBadge.className = "mem-badge";
+      stateBadge.textContent = item.active
+        ? "Đang dùng"
+        : item.managed
+          ? "Đã tải"
+          : "Nguồn cục bộ";
+      badges.append(sizeTag, stateBadge);
+
+      head.append(left, badges);
+
+      const pathRow = document.createElement("div");
+      pathRow.className = "download-path-row";
+      const pathCode = document.createElement("code");
+      pathCode.className = "download-path-code";
+      pathCode.textContent = item.path;
+      pathCode.title = item.path;
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "secondary downloads-mini-btn";
+      copyBtn.textContent = "Sao chép";
+      copyBtn.onclick = () => copyTextFeedback(copyBtn, item.path, "Sao chép");
+      pathRow.append(pathCode, copyBtn);
+
+      const actions = document.createElement("div");
+      actions.className = "download-item-actions";
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "secondary";
+      openBtn.textContent = "Xem trong Explorer";
+      openBtn.onclick = () => void revealInExplorer(item.path, "downloads-status");
+      actions.append(openBtn);
+
+      if (item.removable) {
+        const rmBtn = document.createElement("button");
+        rmBtn.type = "button";
+        rmBtn.className = "secondary danger downloads-delete-btn";
+        rmBtn.textContent = "Gỡ";
+        rmBtn.disabled = lockEdits;
+        rmBtn.onclick = () => {
+          if (!window.confirm(`Gỡ “${item.name}” (${formatBytes(item.size_bytes, true)}) khỏi ổ đĩa?`)) return;
+          void action(async () => {
+            const [updatedSnap, updatedOverview, msg] = await invoke<[Snapshot, DownloadedResourcesOverview, string]>(
+              "delete_downloaded_resource",
+              { kind: item.remove_kind, target: item.remove_target },
+            );
+            downloadedOverview = updatedOverview;
+            showState(updatedSnap, false);
+            syncVoiceDerivedUI(updatedSnap);
+            renderDownloadedResources();
+            return msg;
+          }, "downloads-status");
+        };
+        actions.append(rmBtn);
+      }
+
+      card.append(head, pathRow, actions);
+      return card;
+    }));
+  }
+
+  async function refreshDownloadedResources() {
+    try {
+      downloadedOverview = await invoke<DownloadedResourcesOverview>("get_downloaded_resources");
+      renderDownloadedResources();
+    } catch (error) {
+      el("downloads-status").textContent = String(error);
+    }
+  }
+
+  function friendlySttModelLabel(fname: string): string {
+    switch (fname.toLowerCase()) {
+      case "ggml-small-q5_1.bin": return "Whisper Small Q5_1";
+      case "ggml-large-v3-turbo-q5_0.bin": return "Large v3 Turbo Q5_0";
+      case "ggml-large-v3-turbo-q8_0.bin": return "Large v3 Turbo Q8_0";
+      case "ggml-large-v3-q5_0.bin": return "Large v3 Q5_0";
+      case "ggml-large-v3-q8_0.bin": return "Large v3 Q8_0";
+      case "ggml-phowhisper-large-q8_0.bin": return "PhoWhisper Large Q8_0";
+      default: return fname;
+    }
+  }
+
+  function friendlyViVoiceLabel(name: string, data: Snapshot): string {
+    const vieneuReady = !!data.voice_summary?.vieneu_ready;
+    const piperViReady = !!data.voice_summary?.piper_vi_ready;
+    if (name === "Piper (Nhẹ)") {
+      return piperViReady ? "Piper (Nữ · Sẵn sàng)" : "Piper (Nữ · Chưa tải)";
+    }
+    const gender = name === "Hải Đăng" || name === "Thiện Minh" ? "Nam" : "Nữ";
+    return vieneuReady ? `${name} (${gender} · VieNeu)` : `${name} (${gender} · Cần gói VieNeu)`;
+  }
+
+  function updateTtsVoiceHint(data: Snapshot) {
+    const sum = data.voice_summary;
+    const chosenVi = select("voice-vi").value || data.settings.voice.voice_vi;
+    const chosenProvider = select("tts-provider").value || data.settings.voice.tts_provider || "auto";
+    const hintEl = el("tts-voice-hint");
+    if (chosenProvider === "piper_standalone" && chosenVi !== "Piper (Nhẹ)") {
+      hintEl.textContent = `Nguồn TTS đang khóa ở “Piper Standalone” (chỉ có 1 giọng nữ vi_VN-vais1000-medium), nên giọng “${chosenVi}” sẽ không được áp dụng. Chọn “Tự động” hoặc “Gói Python cục bộ” để dùng ${chosenVi}.`;
+    } else if (!sum?.vieneu_ready && chosenVi !== "Piper (Nhẹ)") {
+      hintEl.textContent = `Giọng “${chosenVi}” thuộc gói VieNeu Python (hiện chưa phát hiện trên máy); khi phát sẽ tự dùng ${sum?.piper_vi_ready ? "Piper Standalone (giọng nữ)" : "Windows SAPI"}.`;
+    } else if (sum?.vieneu_ready) {
+      hintEl.textContent = "Gói Python VieNeu đang sẵn sàng (Hải Đăng & Thiện Minh: giọng Nam · Trúc Ly, Mai Anh, Thùy Dung: giọng Nữ).";
+    } else {
+      hintEl.textContent = "Đang dùng giọng nhẹ Piper Standalone (Nữ · vi_VN-vais1000-medium).";
+    }
+  }
+
+  function syncVoiceDerivedUI(data: Snapshot) {
+    const v = data.settings.voice;
+    const sum = data.voice_summary;
+    const autoTarget = sum?.active_stt_model ? ` · đang chọn ${friendlySttModelLabel(sum.active_stt_model)}` : "";
+    const knownModels = new Set(data.stt_models || []);
+    const selectedModel = v.stt_local_model && knownModels.has(v.stt_local_model) ? v.stt_local_model : "";
+    fillSelect(
+      select("stt-local-model"),
+      [
+        { value: "", label: `Tự động (ưu tiên chuẩn nhất${autoTarget})` },
+        ...(data.stt_models || []).map((m) => ({ value: m, label: `${friendlySttModelLabel(m)} (${m})` })),
+      ],
+      selectedModel,
+    );
+    const currentVi = select("voice-vi").value || v.voice_vi;
+    fillSelect(
+      select("voice-vi"),
+      data.devices.vi_voices.map((name) => ({ value: name, label: friendlyViVoiceLabel(name, data) })),
+      currentVi,
+    );
+    el("oww-hint").textContent = sum?.oww_runnable
+      ? "openWakeWord ONNX đã sẵn sàng (<80ms, CPU <1%)."
+      : sum?.oww_models_ready
+        ? "Đã tải file ONNX nhưng máy chưa có Python onnxruntime — chế độ Tự động sẽ dùng Whisper."
+        : "Chưa có bộ openWakeWord (chế độ Tự động sẽ dùng Whisper nhận diện “Jarvis”).";
+    updateTtsVoiceHint(data);
+    el("clear-stt-key").hidden = !data.has_stt_key;
+    el("clear-tts-key").hidden = !data.has_tts_key;
+  }
+
+  function renderVoicePackManager() {
+    if (!snapshot) return;
+    const sum = snapshot.voice_summary;
+    const comps = snapshot.voice_components || [];
+
+    const strip = el("voice-health-strip");
+    const mkHealthPill = (text: string, cls: "ok" | "warn" | "") => {
+      const span = document.createElement("span");
+      span.className = `voice-health-pill${cls ? ` ${cls}` : ""}`;
+      span.textContent = text;
+      return span;
+    };
+    const sttPill = sum.stt_ready
+      ? mkHealthPill(`STT: ${sum.stt_runtime === "vulkan" ? "GPU Vulkan" : "CPU"} · ${friendlySttModelLabel(sum.active_stt_model || "whisper")}`, "ok")
+      : mkHealthPill("STT cục bộ: Chưa cài", "warn");
+    const ttsPill = sum.vieneu_ready
+      ? mkHealthPill("TTS Việt: VieNeu Python", "ok")
+      : sum.piper_vi_ready
+        ? mkHealthPill("TTS Việt: Piper Standalone", "ok")
+        : mkHealthPill("TTS Việt: Windows SAPI dự phòng", "");
+    const owwPill = sum.oww_runnable
+      ? mkHealthPill("Wake: openWakeWord sẵn sàng", "ok")
+      : sum.oww_models_ready
+        ? mkHealthPill("Wake: OWW thiếu Python (dùng Whisper)", "")
+        : mkHealthPill("Wake: Whisper", "");
+    const pills = [sttPill, ttsPill, owwPill];
+    if (sum.total_managed_bytes > 0) {
+      pills.push(mkHealthPill(`Dung lượng: ${formatBytes(sum.total_managed_bytes)}`, ""));
+    }
+    if (sum.imported_source) {
+      pills.push(mkHealthPill(`Nguồn cục bộ: ${sum.imported_source}`, ""));
+    }
+    strip.replaceChildren(...pills);
+
+    const grid = el("voice-components-grid");
+    const groups: { key: string; title: string }[] = [
+      { key: "stt_runtime", title: "1. Bộ tăng tốc nhận dạng (STT Runtime)" },
+      { key: "stt_model", title: "2. Model nhận diện giọng nói (Whisper Offline)" },
+      { key: "tts", title: "3. Giọng đọc phản hồi Offline (Piper Standalone)" },
+      { key: "wake", title: "4. Từ đánh thức rảnh tay (Wake Word)" },
+    ];
+
+    const nodes: HTMLElement[] = [];
+    for (const grp of groups) {
+      const items = comps.filter((c) => c.group === grp.key);
+      if (!items.length) continue;
+      const heading = document.createElement("h4");
+      heading.className = "voice-group-title";
+      heading.textContent = grp.title;
+      nodes.push(heading);
+
+      const section = document.createElement("div");
+      section.className = "voice-pack-grid";
+      for (const comp of items) {
+        const card = document.createElement("article");
+        card.className = `voice-pack-card${comp.installed ? " installed" : ""}${comp.active ? " active" : ""}`;
+
+        const head = document.createElement("div");
+        head.className = "local-card-head";
+        const titleWrap = document.createElement("div");
+        const title = document.createElement("strong");
+        title.textContent = comp.name;
+        const meta = document.createElement("div");
+        meta.className = "voice-pack-meta";
+        const diskStr = comp.disk_bytes ? ` · ${formatBytes(comp.disk_bytes)}` : "";
+        meta.textContent = `${comp.subtitle} · ${comp.size_label}${diskStr}`;
+        titleWrap.append(title, meta);
+
+        const badge = document.createElement("span");
+        badge.className = "mem-badge";
+        badge.textContent = comp.active && comp.installed
+          ? "Đang dùng"
+          : comp.installed
+            ? "Đã cài"
+            : "Chưa cài";
+        head.append(titleWrap, badge);
+
+        const desc = document.createElement("p");
+        desc.className = "local-card-desc";
+        desc.textContent = comp.description;
+        card.append(head, desc);
+
+        if (comp.note) {
+          const note = document.createElement("p");
+          note.className = "voice-pack-note";
+          note.textContent = comp.note;
+          card.append(note);
+        }
+
+        const actions = document.createElement("div");
+        actions.className = "voice-pack-actions";
+
+        if (!comp.installed) {
+          if (comp.id === "vieneu_python") {
+            const impBtn = document.createElement("button");
+            impBtn.type = "button";
+            impBtn.className = "secondary";
+            impBtn.textContent = "Tự nhận gói cục bộ";
+            impBtn.disabled = settingsBusy;
+            impBtn.onclick = () => void action(async () => {
+              const updated = await invoke<Snapshot>("import_voice_pack", { autoLocal: true });
+              showState(updated, false);
+              syncVoiceDerivedUI(updated);
+              return updated.voice_summary?.vieneu_ready
+                ? "Đã kích hoạt gói VieNeu Python (5 giọng Việt Nam/Nữ)."
+                : "Đã quét thư mục cục bộ nhưng chưa thấy gói VieNeu ONNX + Python.";
+            }, "voice-download-status");
+            actions.append(impBtn);
+          } else {
+            const dlBtn = document.createElement("button");
+            dlBtn.type = "button";
+            dlBtn.className = comp.id === "piper_vi_standalone" || comp.id === "whisper_turbo_q5" ? "primary" : "secondary";
+            dlBtn.textContent = "Tải & Cài";
+            dlBtn.disabled = settingsBusy;
+            dlBtn.onclick = () => void action(async () => {
+              const statusEl = el("voice-download-status");
+              statusEl.textContent = `Đang tải ${comp.name}…`;
+              const progress = new Channel<string>();
+              progress.onmessage = (text) => { statusEl.textContent = text; };
+              const [updated, msg] = await invoke<[Snapshot, string]>("download_voice_component", { component: comp.id, progress });
+              showState(updated, false);
+              syncVoiceDerivedUI(updated);
+              return msg;
+            }, "voice-download-status");
+            actions.append(dlBtn);
+          }
+        } else {
+          if (comp.group === "stt_model" && !comp.active) {
+            const useBtn = document.createElement("button");
+            useBtn.type = "button";
+            useBtn.className = "primary";
+            useBtn.textContent = "Chọn dùng";
+            useBtn.disabled = settingsBusy;
+            useBtn.onclick = () => void action(async () => {
+              const updated = await invoke<Snapshot>("select_stt_model", { modelFile: comp.filename });
+              showState(updated, false);
+              syncVoiceDerivedUI(updated);
+              return `Đã chuyển sang model ${comp.name}.`;
+            }, "voice-download-status");
+            actions.append(useBtn);
+          }
+          if (comp.id !== "vieneu_python") {
+            const reinstallBtn = document.createElement("button");
+            reinstallBtn.type = "button";
+            reinstallBtn.className = "secondary";
+            reinstallBtn.textContent = "Cài lại";
+            reinstallBtn.disabled = settingsBusy;
+            reinstallBtn.onclick = () => void action(async () => {
+              const statusEl = el("voice-download-status");
+              statusEl.textContent = `Đang cài lại ${comp.name}…`;
+              const progress = new Channel<string>();
+              progress.onmessage = (text) => { statusEl.textContent = text; };
+              const [updated, msg] = await invoke<[Snapshot, string]>("download_voice_component", { component: comp.id, progress });
+              showState(updated, false);
+              syncVoiceDerivedUI(updated);
+              return msg;
+            }, "voice-download-status");
+            actions.append(reinstallBtn);
+          }
+
+          if (comp.path) {
+            const explorerBtn = document.createElement("button");
+            explorerBtn.type = "button";
+            explorerBtn.className = "secondary";
+            explorerBtn.textContent = "Xem trong Explorer";
+            explorerBtn.title = comp.path;
+            explorerBtn.onclick = () => void revealInExplorer(comp.path!, "voice-download-status");
+            actions.append(explorerBtn);
+          }
+
+          if (comp.removable) {
+            const rmBtn = document.createElement("button");
+            rmBtn.type = "button";
+            rmBtn.className = "secondary danger";
+            rmBtn.textContent = "Gỡ";
+            rmBtn.disabled = settingsBusy;
+            rmBtn.onclick = () => {
+              if (!window.confirm(`Gỡ ${comp.name} khỏi máy?`)) return;
+              void action(async () => {
+                const [updated, msg] = await invoke<[Snapshot, string]>("remove_voice_component", { component: comp.id });
+                showState(updated, false);
+                syncVoiceDerivedUI(updated);
+                return msg;
+              }, "voice-download-status");
+            };
+            actions.append(rmBtn);
+          }
+        }
+        card.append(actions);
+        section.append(card);
+      }
+      nodes.push(section);
+    }
+    grid.replaceChildren(...nodes);
+  }
+
   function showState(data: Snapshot, fill: boolean) {
     snapshot = data;
     const settings = data.settings;
@@ -1503,14 +2016,7 @@ async function bootMainApp() {
       el("stt-provider").querySelectorAll<HTMLInputElement>("input").forEach((option) => {
         option.checked = option.value === (v.stt_provider || "local");
       });
-      fillSelect(
-        select("stt-local-model"),
-        [
-          { value: "", label: "Tự động (ưu tiên model chuẩn nhất)" },
-          ...(data.stt_models || []).map((m) => ({ value: m, label: m })),
-        ],
-        v.stt_local_model || "",
-      );
+      syncVoiceDerivedUI(data);
       input("stt-cloud-url").value = v.stt_cloud_url || "";
       input("stt-cloud-model").value = v.stt_cloud_model || "whisper-1";
       input("stt-cloud-key").value = "";
@@ -1527,9 +2033,6 @@ async function bootMainApp() {
         ? "Đã lưu API key riêng (để trống để giữ nguyên)"
         : "Để trống = dùng chung API key chính";
       select("wake-engine").value = v.wake_engine || "auto";
-      el("oww-hint").textContent = data.oww_ready
-        ? "openWakeWord ONNX đã sẵn sàng (<80ms, CPU <1%)."
-        : "Chưa có file ONNX openWakeWord trong .local/wakeword (sẽ dùng Whisper).";
       el("stt-cloud-box").hidden = (v.stt_provider || "local") !== "cloud";
       fillSelect(
         select("mic-device"),
@@ -1543,9 +2046,10 @@ async function bootMainApp() {
       );
       fillSelect(
         select("voice-vi"),
-        data.devices.vi_voices.map((name) => ({ value: name, label: name })),
+        data.devices.vi_voices.map((name) => ({ value: name, label: friendlyViVoiceLabel(name, data) })),
         v.voice_vi,
       );
+      updateTtsVoiceHint(data);
       fillSelect(
         select("voice-en"),
         data.devices.en_voices.map((name) => ({ value: name, label: name })),
@@ -1565,11 +2069,17 @@ async function bootMainApp() {
     const pttHint = v.ptt_hotkey ? ` (${v.ptt_hotkey})` : "";
     el("mic-btn").title = `Nhấn để nói${pttHint}`;
     renderStatusBadges();
+    renderVoicePackManager();
     syncPersonaControls();
     renderMemories();
     renderMcpServers();
     renderLocalModels();
     renderUsage(data.usage);
+    if (activeSettingsTab === "downloads" && !el("settings").hidden) {
+      void refreshDownloadedResources();
+    } else {
+      downloadedOverview = null;
+    }
     el("app-version-label").textContent = `v${data.app_version || "0.1.0"}`;
     el("about-version").textContent = `Phiên bản v${data.app_version || "0.1.0"}`;
     el("key-status").textContent = data.has_key
@@ -1582,15 +2092,16 @@ async function bootMainApp() {
       : activeLocal
         ? `Chưa cài ${activeLocal.name} (${activeLocal.size_label}). Hãy bấm Tải về hoặc Nhập GGUF ở thẻ bên dưới.`
         : "Chưa cài model cục bộ nào.";
-    const sttStatusText = data.voice_ready
-      ? `STT sẵn sàng (${data.whisper_vulkan_ready ? "GPU Vulkan" : "CPU"})`
+    const vSum = data.voice_summary;
+    const sttStatusText = vSum?.stt_ready
+      ? `STT sẵn sàng (${vSum.stt_runtime === "vulkan" ? "GPU Vulkan" : "CPU"} · ${friendlySttModelLabel(vSum.active_stt_model || "whisper")})`
       : v.stt_provider === "cloud"
         ? "STT dùng Cloud"
         : "Chưa cài STT cục bộ";
-    const ttsStatusText = data.piper_status?.has_vi
-      ? "Giọng Việt Piper sẵn sàng"
-      : data.voice_ready
-        ? "Gói giọng nói cục bộ sẵn sàng"
+    const ttsStatusText = vSum?.vieneu_ready
+      ? "Giọng Việt VieNeu Python sẵn sàng"
+      : vSum?.piper_vi_ready
+        ? "Giọng Việt Piper Standalone sẵn sàng"
         : v.tts_provider === "cloud"
           ? "Cloud TTS"
           : "Chưa tải giọng Việt Piper (đang dùng SAPI dự phòng)";
@@ -1631,6 +2142,11 @@ async function bootMainApp() {
     el<HTMLButtonElement>("app-update-banner-install").disabled = updateInstalling || settingsBusy || !snapshot;
     el<HTMLButtonElement>("app-update-banner-dismiss").disabled = updateInstalling;
     el<HTMLButtonElement>("about-primary-btn").disabled = updateInstalling || settingsBusy || !!turn || !!navigation || !snapshot;
+    const dlEditDisabled = updateInstalling || settingsBusy || !!turn || !!navigation || !snapshot;
+    el<HTMLButtonElement>("downloads-refresh").disabled = dlEditDisabled;
+    document.querySelectorAll<HTMLButtonElement>("#downloads-list .downloads-delete-btn").forEach((btn) => {
+      btn.disabled = dlEditDisabled;
+    });
     if (workspaceRefresh && !navigation && !settingsBusy && workspace) {
       workspaceRefresh = false;
       changeWorkspace();
@@ -1654,11 +2170,20 @@ async function bootMainApp() {
       item.append(name, resourceButton("Thu hồi", { type: "revoke_folder", path }));
       return item;
     }));
+    const utf8Encoder = new TextEncoder();
+    const skillByteLen = (s: string) => utf8Encoder.encode(s).length;
+    const enabledSkills = settings.skills.filter((s) => s.enabled);
+    const enabledBytes = enabledSkills.reduce((acc, s) => acc + skillByteLen(s.content), 0);
+    el("skills-budget-hint").textContent = settings.skills.length === 0
+      ? "Chưa có skill nào trong workspace này. Bấm “Nạp bộ skill mặc định” để cài sẵn 8 skill thông dụng hoặc “Nhập skill” từ thư mục SKILL.md."
+      : `Đã bật ${enabledSkills.length}/${settings.skills.length} skill · ${(enabledBytes / 1024).toFixed(1).replace(".", ",")} KB / 23,4 KB tối đa — bấm vào tên skill để xem nội dung chi tiết.`;
+
     el("skills").replaceChildren(...settings.skills.map((skill) => {
       const item = document.createElement("li");
       const details = document.createElement("details");
       const summary = document.createElement("summary");
-      summary.textContent = skill.name;
+      const kbLabel = (skillByteLen(skill.content) / 1024).toFixed(1).replace(".", ",");
+      summary.textContent = `${skill.name} (${kbLabel} KB)`;
       const content = document.createElement("pre");
       content.textContent = skill.content;
       details.append(summary, content);
@@ -2445,6 +2970,15 @@ async function bootMainApp() {
           testBtn.onclick = () => void action(() => invoke<string>("test_connection", { workspaceId: workspace.active, useLocal: true }));
           actions.append(testBtn);
         }
+        if (m.path) {
+          const explorerBtn = document.createElement("button");
+          explorerBtn.type = "button";
+          explorerBtn.className = "secondary";
+          explorerBtn.textContent = "Xem trong Explorer";
+          explorerBtn.title = m.path;
+          explorerBtn.onclick = () => void revealInExplorer(m.path!, "settings-status");
+          actions.append(explorerBtn);
+        }
         const delBtn = document.createElement("button");
         delBtn.type = "button";
         delBtn.className = "secondary danger";
@@ -2718,6 +3252,33 @@ async function bootMainApp() {
     btn.onclick = () => setSettingsTab(btn.dataset.settingsTab || "general");
   });
   setSettingsTab(activeSettingsTab);
+  document.querySelectorAll<HTMLButtonElement>("#downloads-filters .downloads-filter-btn").forEach((btn) => {
+    btn.onclick = () => {
+      activeDownloadsFilter = btn.dataset.dlFilter || "all";
+      renderDownloadedResources();
+    };
+  });
+  el("downloads-refresh").onclick = () => void (async () => {
+    el("downloads-status").textContent = "Đang làm mới danh sách tài nguyên…";
+    await refreshDownloadedResources();
+    el("downloads-status").textContent = downloadedOverview
+      ? `Đã cập nhật: ${downloadedOverview.total_items} mục (${formatBytes(downloadedOverview.total_managed_bytes, true)}).`
+      : "";
+  })();
+  el("downloads-copy-root").onclick = () => {
+    if (downloadedOverview?.root_dir) {
+      copyTextFeedback(el<HTMLButtonElement>("downloads-copy-root"), downloadedOverview.root_dir, "Sao chép");
+    }
+  };
+  el("downloads-open-root").onclick = () => {
+    if (downloadedOverview?.root_dir) {
+      void revealInExplorer(downloadedOverview.root_dir, "downloads-status");
+    } else {
+      void openManagedFolder("root", "downloads-status");
+    }
+  };
+  el("open-voice-folder").onclick = () => void openManagedFolder("voice", "voice-download-status");
+  el("open-local-folder").onclick = () => void openManagedFolder("llm", "settings-status");
   document.querySelectorAll<HTMLButtonElement>(".usage-subtab").forEach((btn) => {
     btn.onclick = () => setUsageSubView(btn.dataset.usageView || "overview");
   });
@@ -3013,6 +3574,7 @@ async function bootMainApp() {
   };
   el("grant-folder").onclick = () => editResource({ type: "grant_folder" });
   el("import-skill").onclick = () => editResource({ type: "import_skill" });
+  el("install-default-skills").onclick = () => editResource({ type: "install_default_skills" });
   el("clear-attachment").onclick = () => setAttachment();
   el("attach").onclick = async () => {
     if (navigation || settingsBusy) return;
@@ -3292,30 +3854,53 @@ async function bootMainApp() {
     });
   };
   el("import-voice-auto").onclick = () => void action(async () => {
-    showState(await invoke<Snapshot>("import_voice_pack", { autoLocal: true }), true);
+    const updated = await invoke<Snapshot>("import_voice_pack", { autoLocal: true });
+    showState(updated, false);
+    syncVoiceDerivedUI(updated);
     return "Đã kích hoạt Gói giọng nói từ thư mục cục bộ.";
-  });
+  }, "voice-download-status");
   el("import-voice-folder").onclick = () => void action(async () => {
     const updated = await invoke<Snapshot>("import_voice_pack", { autoLocal: false });
-    showState(updated, true);
+    showState(updated, false);
+    syncVoiceDerivedUI(updated);
     return updated.voice_ready ? "Đã nhập Gói giọng nói." : "";
-  });
-  el("download-voice-pack").onclick = () => void action(async () => {
-    const component = select("voice-download-pack").value;
-    const statusEl = el("voice-download-status");
-    statusEl.textContent = "Đang kết nối máy chủ tải gói…";
-    const progress = new Channel<string>();
-    progress.onmessage = (text) => { statusEl.textContent = text; };
-    const [updated, msg] = await invoke<[Snapshot, string]>("download_voice_component", { component, progress });
-    showState(updated, true);
-    return msg;
   }, "voice-download-status");
   el("remove-voice").onclick = () => {
-    if (window.confirm("Gỡ cấu hình Gói giọng nói khỏi hồ sơ hiện tại?")) void action(async () => {
-      showState(await invoke<Snapshot>("remove_voice_pack"), true);
-      return "Đã gỡ Gói giọng nói.";
-    });
+    if (window.confirm("Gỡ toàn bộ Gói giọng nói (Whisper STT, Piper, Wake Word) khỏi thư mục Jarvis?")) void action(async () => {
+      const updated = await invoke<Snapshot>("remove_voice_pack");
+      showState(updated, false);
+      syncVoiceDerivedUI(updated);
+      return "Đã gỡ toàn bộ Gói giọng nói.";
+    }, "voice-download-status");
   };
+  el("clear-stt-key").onclick = () => void action(async () => {
+    const updated = await invoke<Snapshot>("save_settings", {
+      settings: snapshot.settings,
+      apiKey: "",
+      deleteKey: false,
+      sttApiKey: "",
+      deleteSttKey: true,
+      ttsApiKey: "",
+      deleteTtsKey: false,
+    });
+    showState(updated, false);
+    syncVoiceDerivedUI(updated);
+    return "Đã xóa API key Cloud STT riêng.";
+  }, "voice-test-status");
+  el("clear-tts-key").onclick = () => void action(async () => {
+    const updated = await invoke<Snapshot>("save_settings", {
+      settings: snapshot.settings,
+      apiKey: "",
+      deleteKey: false,
+      sttApiKey: "",
+      deleteSttKey: false,
+      ttsApiKey: "",
+      deleteTtsKey: true,
+    });
+    showState(updated, false);
+    syncVoiceDerivedUI(updated);
+    return "Đã xóa API key Cloud TTS riêng.";
+  }, "voice-test-status");
   el("stt-provider").querySelectorAll<HTMLInputElement>("input").forEach((option) => {
     option.onchange = () => {
       el("stt-cloud-box").hidden = option.value !== "cloud";
@@ -3323,10 +3908,43 @@ async function bootMainApp() {
   });
   select("tts-provider").onchange = () => {
     el("tts-cloud-box").hidden = select("tts-provider").value !== "cloud";
+    if (snapshot) updateTtsVoiceHint(snapshot);
   };
-  el("test-mic").onclick = () => void action(() => invoke<string>("test_mic"));
-  el("test-tts-vi").onclick = () => void action(() => invoke<string>("test_tts", { english: false }));
-  el("test-tts-en").onclick = () => void action(() => invoke<string>("test_tts", { english: true }));
+  select("voice-vi").onchange = () => {
+    if (snapshot) updateTtsVoiceHint(snapshot);
+  };
+  el("test-mic").onclick = () => void action(() => {
+    el("voice-test-status").textContent = "Đang thu thử microphone 2,5 giây… hãy nói một câu ngắn.";
+    return invoke<string>("test_mic", {
+      mic: select("mic-device").value,
+      language: el("voice-lang").querySelector<HTMLInputElement>("input:checked")?.value ?? "vi",
+      sttProvider: el("stt-provider").querySelector<HTMLInputElement>("input:checked")?.value ?? "local",
+      sttBackend: el("stt-backend").querySelector<HTMLInputElement>("input:checked")?.value ?? "auto",
+      sttLocalModel: select("stt-local-model").value,
+    });
+  }, "voice-test-status");
+  el("test-tts-vi").onclick = () => void action(() => {
+    el("voice-test-status").textContent = "Đang phát thử giọng tiếng Việt…";
+    return invoke<string>("test_tts", {
+      english: false,
+      speaker: select("speaker-device").value,
+      speed: Number(input("voice-speed").value),
+      ttsProvider: select("tts-provider").value || "auto",
+      voiceVi: select("voice-vi").value,
+      voiceEn: select("voice-en").value,
+    });
+  }, "voice-test-status");
+  el("test-tts-en").onclick = () => void action(() => {
+    el("voice-test-status").textContent = "Đang phát thử giọng tiếng Anh…";
+    return invoke<string>("test_tts", {
+      english: true,
+      speaker: select("speaker-device").value,
+      speed: Number(input("voice-speed").value),
+      ttsProvider: select("tts-provider").value || "auto",
+      voiceVi: select("voice-vi").value,
+      voiceEn: select("voice-en").value,
+    });
+  }, "voice-test-status");
   el("audit").onclick = () => void action(async () => { await invoke("export_audit"); return ""; });
   el("export-diagnostics").onclick = () => void action(() => invoke<string>("export_diagnostics"));
 
@@ -3455,13 +4073,22 @@ async function bootMainApp() {
         r.checked = r.value === sttMode;
       });
       el("ob-stt-dl-row").hidden = sttMode === "cloud";
+      const sttBadge = el("ob-stt-badge");
+      const vSum = snapshot.voice_summary;
+      if (vSum?.stt_ready) {
+        sttBadge.textContent = `✓ ${vSum.stt_runtime === "vulkan" ? "Vulkan GPU" : "CPU"} · ${friendlySttModelLabel(vSum.active_stt_model || "Whisper")}`;
+      } else {
+        sttBadge.textContent = sttMode === "cloud" ? "Cloud STT" : "Chưa cài STT";
+      }
       const badge = el("ob-tts-badge");
-      if (snapshot.piper_status?.has_vi) {
+      if (vSum?.piper_vi_ready) {
         badge.textContent = "✓ Piper Việt đã cài";
         el("ob-dl-piper-vi").textContent = "Cài lại giọng Việt Piper";
         el("ob-dl-piper-vi").className = "secondary";
-      } else if (snapshot.voice_ready) {
-        badge.textContent = "✓ Gói giọng nói sẵn sàng";
+      } else if (vSum?.vieneu_ready) {
+        badge.textContent = "✓ VieNeu Python sẵn sàng";
+        el("ob-dl-piper-vi").textContent = "Tải thêm Piper dự phòng (~75 MB)";
+        el("ob-dl-piper-vi").className = "secondary";
       } else {
         badge.textContent = "Chưa cài (~75 MB)";
         el("ob-dl-piper-vi").textContent = "Tải giọng Việt Piper (~75 MB)";

@@ -22,6 +22,101 @@ pub struct Skill {
     pub enabled: bool,
 }
 
+pub fn preset_key_for_workspace_name(name: &str) -> &'static str {
+    let lower = name.trim().to_lowercase();
+    if lower == "làm việc" {
+        "work"
+    } else if lower == "giải trí" {
+        "play"
+    } else {
+        "default"
+    }
+}
+
+pub fn default_skills_for_preset(preset: &str) -> Vec<Skill> {
+    let catalog: [(&str, &str); 8] = [
+        ("system-doctor", include_str!("../skills/system-doctor/SKILL.md")),
+        ("dev-copilot", include_str!("../skills/dev-copilot/SKILL.md")),
+        ("daily-planner", include_str!("../skills/daily-planner/SKILL.md")),
+        (
+            "clipboard-translator",
+            include_str!("../skills/clipboard-translator/SKILL.md"),
+        ),
+        ("screen-helper", include_str!("../skills/screen-helper/SKILL.md")),
+        (
+            "windows-automation",
+            include_str!("../skills/windows-automation/SKILL.md"),
+        ),
+        (
+            "gaming-companion",
+            include_str!("../skills/gaming-companion/SKILL.md"),
+        ),
+        ("research-brief", include_str!("../skills/research-brief/SKILL.md")),
+    ];
+
+    catalog
+        .into_iter()
+        .map(|(name, raw)| {
+            let enabled = match preset {
+                "work" => matches!(
+                    name,
+                    "system-doctor"
+                        | "dev-copilot"
+                        | "daily-planner"
+                        | "clipboard-translator"
+                        | "research-brief"
+                ),
+                "play" => matches!(name, "gaming-companion" | "system-doctor" | "screen-helper"),
+                _ => matches!(
+                    name,
+                    "system-doctor"
+                        | "dev-copilot"
+                        | "daily-planner"
+                        | "clipboard-translator"
+                        | "screen-helper"
+                ),
+            };
+            Skill {
+                name: name.to_owned(),
+                content: raw.replace("\r\n", "\n"),
+                enabled,
+            }
+        })
+        .collect()
+}
+
+pub fn merge_default_skills(skills: &mut Vec<Skill>, preset: &str) -> usize {
+    let mut enabled_bytes: usize = skills
+        .iter()
+        .filter(|s| s.enabled)
+        .map(|s| s.content.len())
+        .sum();
+    let mut added = 0;
+
+    for mut skill in default_skills_for_preset(preset) {
+        if skills.len() >= 16 {
+            break;
+        }
+        if skills
+            .iter()
+            .any(|existing| existing.name.eq_ignore_ascii_case(&skill.name))
+        {
+            continue;
+        }
+        if skill.enabled {
+            if enabled_bytes.saturating_add(skill.content.len()) <= MAX_TEXT {
+                enabled_bytes += skill.content.len();
+            } else {
+                skill.enabled = false;
+            }
+        }
+        skills.push(skill);
+        added += 1;
+    }
+
+    added
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {

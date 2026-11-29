@@ -47,6 +47,8 @@ pub struct LocalModelView {
     pub description: String,
     pub installed: bool,
     pub active: bool,
+    pub path: Option<String>,
+    pub disk_bytes: Option<u64>,
 }
 
 pub fn catalog() -> Vec<LocalModelSpec> {
@@ -146,17 +148,25 @@ pub fn views(folder: &Path, active_id: &str) -> Vec<LocalModelView> {
     let has_runtime = folder.join("runtime/llama-server.exe").is_file();
     catalog()
         .into_iter()
-        .map(|spec| LocalModelView {
-            installed: has_runtime && folder.join(spec.gguf).is_file(),
-            active: spec.id == resolved,
-            id: spec.id.to_owned(),
-            name: spec.name.to_owned(),
-            family: spec.family.to_owned(),
-            size_label: spec.size_label.to_owned(),
-            vram_hint: spec.vram_hint.to_owned(),
-            quality_score: spec.quality_score,
-            speed_score: spec.speed_score,
-            description: spec.description.to_owned(),
+        .map(|spec| {
+            let model_file = folder.join(spec.gguf);
+            let file_exists = model_file.is_file();
+            LocalModelView {
+                installed: has_runtime && file_exists,
+                active: spec.id == resolved,
+                id: spec.id.to_owned(),
+                name: spec.name.to_owned(),
+                family: spec.family.to_owned(),
+                size_label: spec.size_label.to_owned(),
+                vram_hint: spec.vram_hint.to_owned(),
+                quality_score: spec.quality_score,
+                speed_score: spec.speed_score,
+                description: spec.description.to_owned(),
+                path: file_exists.then(|| crate::resources::clean_display_path(&model_file)),
+                disk_bytes: file_exists
+                    .then(|| fs::metadata(&model_file).ok().map(|m| m.len()))
+                    .flatten(),
+            }
         })
         .collect()
 }

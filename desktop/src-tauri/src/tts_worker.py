@@ -170,7 +170,7 @@ def main() -> None:
     pool = EnginePool(json.loads(cfg_raw))
     _emit({"id": 0, "ready": True})
     for line in sys.stdin:
-        line = line.strip()
+        line = line.lstrip("\ufeff").strip()
         if not line:
             continue
         req_id = 0

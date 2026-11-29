@@ -698,6 +698,59 @@ impl Drop for DuckGuard {
     }
 }
 
+pub fn remove_dc_offset(samples: &mut [i16]) {
+    if samples.is_empty() {
+        return;
+    }
+    let sum: i64 = samples.iter().map(|&s| s as i64).sum();
+    let mean = (sum as f64 / samples.len() as f64).round();
+    if mean.abs() < 1.0 {
+        return;
+    }
+    let offset = mean as i32;
+    for s in samples.iter_mut() {
+        *s = (*s as i32 - offset).clamp(-32768, 32767) as i16;
+    }
+}
+
+pub fn downsample_pcm_to_16k(sample_rate: u32, samples: &[i16]) -> (u32, Vec<i16>) {
+    if sample_rate <= 16_000 || samples.is_empty() {
+        return (sample_rate, samples.to_vec());
+    }
+    if sample_rate == 48_000 {
+        let mut out = Vec::with_capacity(samples.len() / 3);
+        for trio in samples.chunks_exact(3) {
+            let avg = (trio[0] as i32 + trio[1] as i32 + trio[2] as i32) / 3;
+            out.push(avg as i16);
+        }
+        return (16_000, out);
+    }
+    if sample_rate == 32_000 {
+        let mut out = Vec::with_capacity(samples.len() / 2);
+        for pair in samples.chunks_exact(2) {
+            let avg = (pair[0] as i32 + pair[1] as i32) / 2;
+            out.push(avg as i16);
+        }
+        return (16_000, out);
+    }
+    let ratio = sample_rate as f64 / 16_000.0;
+    let out_len = ((samples.len() as f64) / ratio).floor() as usize;
+    if out_len == 0 {
+        return (16_000, Vec::new());
+    }
+    let mut out = Vec::with_capacity(out_len);
+    let last = samples.len() - 1;
+    for i in 0..out_len {
+        let pos = (i as f64) * ratio;
+        let idx = (pos as usize).min(last);
+        let frac = (pos - idx as f64) as f32;
+        let next = (idx + 1).min(last);
+        let val = (samples[idx] as f32) * (1.0 - frac) + (samples[next] as f32) * frac;
+        out.push(val.round().clamp(-32768.0, 32767.0) as i16);
+    }
+    (16_000, out)
+}
+
 pub fn frame_rms(samples: &[i16]) -> f32 {
     if samples.is_empty() {
         return 0.0;
@@ -734,17 +787,33 @@ pub fn encode_wav(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
     wav
 }
 
-fn prepare_speech_pcm(sample_rate: u32, raw: &[i16]) -> Vec<i16> {
+pub fn prepare_speech_pcm(sample_rate: u32, raw: &[i16]) -> Vec<i16> {
     if raw.is_empty() {
         return Vec::new();
     }
+    let mut buf = raw.to_vec();
+    remove_dc_offset(&mut buf);
+
     let window = (sample_rate as usize / 50).max(1); // 20 ms window
-    let total_windows = raw.len() / window;
+    let total_windows = buf.len() / window;
+    let mut rms_values = Vec::with_capacity(total_windows);
+    for w in 0..total_windows {
+        let slice = &buf[w * window..(w + 1) * window];
+        rms_values.push(frame_rms(slice));
+    }
+    let noise_floor = if rms_values.is_empty() {
+        0.0
+    } else {
+        let mut sorted = rms_values.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        sorted[sorted.len() / 5]
+    };
+    let voice_thresh = (noise_floor * 2.2).clamp(40.0, 350.0);
+
     let mut first_voice = None;
     let mut last_voice = None;
-    for w in 0..total_windows {
-        let slice = &raw[w * window..(w + 1) * window];
-        if frame_rms(slice) >= 85.0 {
+    for (w, &rms) in rms_values.iter().enumerate() {
+        if rms >= voice_thresh {
             if first_voice.is_none() {
                 first_voice = Some(w);
             }
@@ -756,18 +825,18 @@ fn prepare_speech_pcm(sample_rate: u32, raw: &[i16]) -> Vec<i16> {
             let pre_pad = 14usize; // 280 ms pre-roll to preserve initial Vietnamese consonants
             let post_pad = 16usize; // 320 ms post-roll
             let start = f.saturating_sub(pre_pad) * window;
-            let end = ((l + 1 + post_pad) * window).min(raw.len());
-            &raw[start..end]
+            let end = ((l + 1 + post_pad) * window).min(buf.len());
+            &buf[start..end]
         }
-        _ => raw,
+        _ => buf.as_slice(),
     };
     let peak = trimmed
         .iter()
         .map(|&x| (x as i32).abs())
         .max()
         .unwrap_or(0);
-    if peak > 0 && peak < 12_000 {
-        let gain = (12_000.0 / peak as f32).min(8.0);
+    if (120..16_000).contains(&peak) {
+        let gain = (16_000.0 / peak as f32).min(8.0);
         trimmed
             .iter()
             .map(|&x| ((x as f32) * gain).round().clamp(-32767.0, 32767.0) as i16)
@@ -777,13 +846,20 @@ fn prepare_speech_pcm(sample_rate: u32, raw: &[i16]) -> Vec<i16> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureOutcome {
+    Captured(Vec<u8>),
+    Cancelled,
+    TooQuiet,
+}
+
 pub fn record_utterance(
     mic_name: &str,
     stop_signal: &AtomicBool,
     cancel_signal: &AtomicBool,
     auto_vad_stop: bool,
     max_duration: Duration,
-) -> Outcome<Option<Vec<u8>>> {
+) -> Outcome<CaptureOutcome> {
     let device_id = resolve_input_device(mic_name)?;
     let mut hwi = HWAVEIN::default();
     let mut sample_rate = 48_000u32;
@@ -859,14 +935,16 @@ pub fn record_utterance(
     let started = Instant::now();
     let mut stop_seen_at: Option<Instant> = None;
     let mut pcm = Vec::with_capacity(sample_rate as usize * 8);
+    let mut ambient_rms = 28.0f32;
     let mut speech_frames = 0u32;
     let mut silence_ms = 0u32;
+    let mut max_peak = 0i32;
     let buf_count = guard.buffers.len();
     let mut next_buf = 0usize;
 
     while started.elapsed() < max_duration {
         if cancel_signal.load(Ordering::SeqCst) {
-            return Ok(None);
+            return Ok(CaptureOutcome::Cancelled);
         }
         if stop_signal.load(Ordering::SeqCst) && stop_seen_at.is_none() {
             stop_seen_at = Some(Instant::now());
@@ -887,11 +965,24 @@ pub fn record_utterance(
                 for chunk in raw[..recorded].chunks_exact(2) {
                     pcm.push(i16::from_le_bytes([chunk[0], chunk[1]]));
                 }
-                let rms = frame_rms(&pcm[start_idx..]);
-                if rms >= 95.0 {
+                remove_dc_offset(&mut pcm[start_idx..]);
+                let frame = &pcm[start_idx..];
+                let frame_peak = frame.iter().map(|&s| (s as i32).abs()).max().unwrap_or(0);
+                max_peak = max_peak.max(frame_peak);
+                let rms = frame_rms(frame);
+                let onset_gate = (ambient_rms * 2.2).clamp(45.0, 420.0);
+                let sustain_gate = (ambient_rms * 1.5).clamp(35.0, 300.0);
+                let is_speech = if speech_frames == 0 {
+                    rms >= onset_gate && frame_peak >= 140
+                } else {
+                    rms >= sustain_gate && frame_peak >= 110
+                };
+                if is_speech {
                     speech_frames += 1;
                     silence_ms = 0;
-                } else if speech_frames > 0 {
+                } else if speech_frames == 0 {
+                    ambient_rms = (ambient_rms * 0.88 + rms.min(200.0) * 0.12).clamp(10.0, 200.0);
+                } else {
                     silence_ms += 50;
                 }
             }
@@ -910,7 +1001,7 @@ pub fn record_utterance(
         if tail_done {
             break;
         }
-        if auto_vad_stop && speech_frames >= 3 && silence_ms >= 900 {
+        if auto_vad_stop && speech_frames >= 3 && silence_ms >= 850 {
             break;
         }
         if !got_frame {
@@ -919,12 +1010,27 @@ pub fn record_utterance(
     }
 
     drop(guard);
+    if cancel_signal.load(Ordering::SeqCst) {
+        return Ok(CaptureOutcome::Cancelled);
+    }
     let min_samples = (sample_rate as usize) / 7;
-    if cancel_signal.load(Ordering::SeqCst) || speech_frames == 0 || pcm.len() < min_samples {
-        return Ok(None);
+    if pcm.len() < min_samples {
+        return Ok(CaptureOutcome::TooQuiet);
+    }
+    let has_usable_audio = if auto_vad_stop {
+        speech_frames > 0 && max_peak >= 140
+    } else {
+        speech_frames > 0 || max_peak >= 120
+    };
+    if !has_usable_audio {
+        return Ok(CaptureOutcome::TooQuiet);
     }
     let normalized = prepare_speech_pcm(sample_rate, &pcm);
-    Ok(Some(encode_wav(sample_rate, &normalized)))
+    if normalized.is_empty() {
+        return Ok(CaptureOutcome::TooQuiet);
+    }
+    let (out_sr, pcm16k) = downsample_pcm_to_16k(sample_rate, &normalized);
+    Ok(CaptureOutcome::Captured(encode_wav(out_sr, &pcm16k)))
 }
 
 /// Strict passive wake-word capture with adaptive noise floor so ambient hum/clicks never trigger.
@@ -1034,13 +1140,13 @@ pub fn record_wake_candidate(
             let recorded = (hdr.dwBytesRecorded as usize).min(raw.len()) & !1;
             if recorded > 0 {
                 let start_idx = pcm.len();
-                let mut frame_peak = 0i32;
                 for chunk in raw[..recorded].chunks_exact(2) {
-                    let s = i16::from_le_bytes([chunk[0], chunk[1]]);
-                    frame_peak = frame_peak.max((s as i32).abs());
-                    pcm.push(s);
+                    pcm.push(i16::from_le_bytes([chunk[0], chunk[1]]));
                 }
-                let rms = frame_rms(&pcm[start_idx..]);
+                remove_dc_offset(&mut pcm[start_idx..]);
+                let frame = &pcm[start_idx..];
+                let frame_peak = frame.iter().map(|&s| (s as i32).abs()).max().unwrap_or(0);
+                let rms = frame_rms(frame);
                 let onset_gate = (ambient_rms * 2.0).clamp(65.0, 480.0);
                 let sustain_gate = (ambient_rms * 1.4).clamp(48.0, 340.0);
                 let is_onset = rms >= onset_gate && frame_peak >= 220;
@@ -1108,7 +1214,8 @@ pub fn record_wake_candidate(
     if prepared.is_empty() {
         return Ok(None);
     }
-    Ok(Some(encode_wav(sample_rate, &prepared)))
+    let (out_sr, pcm16k) = downsample_pcm_to_16k(sample_rate, &prepared);
+    Ok(Some(encode_wav(out_sr, &pcm16k)))
 }
 
 pub fn clean_for_speech(raw: &str) -> String {
@@ -1412,6 +1519,9 @@ pub fn build_stt_prompt(apps: &BTreeMap<String, String>, language: &str) -> Stri
     .map(str::to_owned)
     .collect::<Vec<_>>();
     for app in apps.keys() {
+        if app_names.len() >= 20 {
+            break;
+        }
         if !app_names.iter().any(|t| t.eq_ignore_ascii_case(app)) {
             app_names.push(app.clone());
         }
@@ -1433,18 +1543,85 @@ fn is_whisper_hallucination(text: &str) -> bool {
     let patterns = [
         "ghiền mì gõ",
         "hãy subscribe",
+        "subscribe cho kênh",
+        "hãy đăng ký",
         "đăng ký kênh",
         "cảm ơn các bạn đã theo dõi",
         "cảm ơn các bạn đã xem",
+        "cảm ơn đã xem",
+        "hẹn gặp lại các bạn",
         "thank you for watching",
         "thanks for watching",
+        "thank you for listening",
         "subtitles by",
         "amara.org",
         "ďakujem za pozornosť",
         "danke für's zuschauen",
         "sous-titres",
+        "mbc 뉴스",
     ];
     patterns.iter().any(|p| lower.contains(p))
+}
+
+fn strip_non_speech_markers(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '♪' {
+            i += 1;
+            continue;
+        }
+        if ch == '[' || ch == '(' {
+            let close = if ch == '[' { ']' } else { ')' };
+            if let Some(rel) = chars[i + 1..].iter().position(|&c| c == close) {
+                let inner: String = chars[i + 1..i + 1 + rel].iter().collect();
+                let lower = inner.trim().to_lowercase();
+                let is_non_speech = matches!(
+                    lower.as_str(),
+                    "blank_audio"
+                        | "music"
+                        | "applause"
+                        | "silence"
+                        | "noise"
+                        | "laughter"
+                        | "inhale"
+                        | "exhale"
+                        | "sigh"
+                        | "âm nhạc"
+                        | "tiếng ồn"
+                        | "vỗ tay"
+                        | "im lặng"
+                        | "nhạc"
+                        | "cười"
+                        | "tiếng thở"
+                ) || lower.starts_with("music ")
+                    || lower.starts_with("âm nhạc ");
+                if is_non_speech {
+                    i += rel + 2;
+                    out.push(' ');
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+pub fn sanitize_stt_text(raw: &str) -> String {
+    let stripped = strip_non_speech_markers(raw);
+    let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_alphanumeric()) {
+        return String::new();
+    }
+    if is_whisper_hallucination(trimmed) {
+        return String::new();
+    }
+    trimmed.to_owned()
 }
 
 #[derive(Default)]
@@ -1536,15 +1713,157 @@ pub struct VoicePack {
 
 impl VoicePack {
     pub fn is_valid(&self) -> bool {
-        self.whisper_server.is_file() && self.stt_model.is_file()
+        self.whisper_server.is_file()
+            && self.stt_model.is_file()
+            && fs::metadata(&self.stt_model).is_ok_and(|m| m.len() > 0)
     }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct VoiceComponentView {
+    pub id: String,
+    pub group: String,
+    pub name: String,
+    pub subtitle: String,
+    pub description: String,
+    pub size_label: String,
+    pub disk_bytes: Option<u64>,
+    pub filename: String,
+    pub installed: bool,
+    pub active: bool,
+    pub removable: bool,
+    pub note: String,
+    pub path: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct VoicePackSummary {
+    pub stt_ready: bool,
+    pub stt_runtime: String,
+    pub active_stt_model: String,
+    pub python_tts_ready: bool,
+    pub vieneu_ready: bool,
+    pub piper_vi_ready: bool,
+    pub piper_en_ready: bool,
+    pub oww_models_ready: bool,
+    pub oww_runnable: bool,
+    pub imported_source: Option<String>,
+    pub total_managed_bytes: u64,
+}
+
+const PREFERRED_STT_MODELS: [&str; 7] = [
+    "ggml-large-v3-q8_0.bin",
+    "ggml-large-v3-q5_0.bin",
+    "ggml-phowhisper-large-q8_0.bin",
+    "ggml-large-v3-turbo-q8_0.bin",
+    "ggml-large-v3-turbo-q5_0.bin",
+    "ggml-medium-q5_0.bin",
+    "ggml-small-q5_1.bin",
+];
+
+fn stt_model_catalog_spec(component: &str) -> Option<(&'static str, &'static str)> {
+    match component {
+        "whisper_small_q5" => Some(("ggml-small-q5_1.bin", "Whisper Small Q5_1")),
+        "whisper_turbo_q5" => Some(("ggml-large-v3-turbo-q5_0.bin", "Whisper Large v3 Turbo Q5_0")),
+        "whisper_turbo_q8" => Some(("ggml-large-v3-turbo-q8_0.bin", "Whisper Large v3 Turbo Q8_0")),
+        "whisper_large_v3_q5" => Some(("ggml-large-v3-q5_0.bin", "Whisper Large v3 Q5_0")),
+        _ => None,
+    }
+}
+
+pub fn stt_model_filename_for_component(component: &str) -> Option<&'static str> {
+    stt_model_catalog_spec(component).map(|(fname, _)| fname)
+}
+
+fn find_nonempty_stt_in_dir(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    for name in PREFERRED_STT_MODELS {
+        let p = dir.join(name);
+        if p.is_file() && fs::metadata(&p).is_ok_and(|m| m.len() > 0) {
+            return Some(p);
+        }
+    }
+    let mut others = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("bin"))
+                && fs::metadata(&p).is_ok_and(|m| m.len() > 0)
+            {
+                others.push(p);
+            }
+        }
+    }
+    others.sort();
+    others.into_iter().next()
 }
 
 pub fn load_pack(root: &Path) -> Option<VoicePack> {
     let path = root.join("voice/pack.json");
-    let data = fs::read(path).ok()?;
-    let pack: VoicePack = serde_json::from_slice(&data).ok()?;
-    pack.is_valid().then_some(pack)
+    let data = fs::read(&path).ok()?;
+    let mut pack: VoicePack = serde_json::from_slice(&data).ok()?;
+    let mut healed = false;
+
+    if !pack.whisper_server.is_file() {
+        let fallback_exe = [
+            root.join("voice/whisper_vulkan/whisper-server.exe"),
+            root.join("voice/whisper/whisper-server.exe"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file());
+        if let Some(exe) = fallback_exe {
+            pack.whisper_server = exe;
+            healed = true;
+        }
+    }
+
+    if !pack.stt_model.is_file() || fs::metadata(&pack.stt_model).is_ok_and(|m| m.len() == 0) {
+        let managed_models = root.join("voice/models");
+        let replacement = find_nonempty_stt_in_dir(&managed_models).or_else(|| {
+            pack.stt_model
+                .parent()
+                .filter(|dir| *dir != managed_models.as_path())
+                .and_then(find_nonempty_stt_in_dir)
+        });
+        if let Some(model) = replacement {
+            pack.stt_model = model;
+            healed = true;
+        }
+    }
+
+    if !pack.piper_vi.as_ref().is_some_and(|p| has_piper_model_pair(p)) {
+        let standalone = root.join("voice/piper/vi_VN-vais1000-medium.onnx");
+        if has_piper_model_pair(&standalone) {
+            pack.piper_vi = Some(standalone);
+            healed = true;
+        } else if pack.piper_vi.is_some() {
+            pack.piper_vi = None;
+            healed = true;
+        }
+    }
+    if !pack.piper_en.as_ref().is_some_and(|p| has_piper_model_pair(p)) {
+        let standalone = root.join("voice/piper/en_US-lessac-medium.onnx");
+        if has_piper_model_pair(&standalone) {
+            pack.piper_en = Some(standalone);
+            healed = true;
+        } else if pack.piper_en.is_some() {
+            pack.piper_en = None;
+            healed = true;
+        }
+    }
+
+    if !pack.is_valid() {
+        return None;
+    }
+    if healed {
+        let _ = crate::write_json(&path, &pack);
+    }
+    Some(pack)
 }
 
 fn find_first_matching(base: &Path, target_name: &str, max_depth: usize) -> Option<PathBuf> {
@@ -1584,6 +1903,8 @@ pub fn import_pack(root: &Path, selected: &Path) -> Outcome<VoicePack> {
     let whisper_server = [
         base.join("whisper/ucrt64/bin/whisper-server.exe"),
         base.join("ucrt64/bin/whisper-server.exe"),
+        base.join("whisper_vulkan/whisper-server.exe"),
+        base.join("whisper/whisper-server.exe"),
         base.join("whisper-server.exe"),
     ]
     .into_iter()
@@ -1591,15 +1912,35 @@ pub fn import_pack(root: &Path, selected: &Path) -> Outcome<VoicePack> {
     .or_else(|| find_first_matching(&base, "whisper-server.exe", 4))
     .ok_or("Không tìm thấy whisper-server.exe trong thư mục đã chọn.")?;
 
-    let stt_model = [
-        base.join("models/ggml-large-v3-turbo-q5_0.bin"),
-        base.join("ggml-large-v3-turbo-q5_0.bin"),
-        base.join("models/ggml-small-q5_1.bin"),
-        base.join("ggml-small-q5_1.bin"),
-    ]
-    .into_iter()
-    .find(|p| p.is_file())
-    .ok_or("Không tìm thấy model Whisper (.bin) trong thư mục đã chọn.")?;
+    let mut stt_candidates = Vec::new();
+    for name in PREFERRED_STT_MODELS {
+        stt_candidates.push(base.join("models").join(name));
+        stt_candidates.push(base.join(name));
+    }
+    let stt_model = stt_candidates
+        .into_iter()
+        .find(|p| p.is_file() && fs::metadata(p).is_ok_and(|m| m.len() > 0))
+        .or_else(|| find_nonempty_stt_in_dir(&base.join("models")))
+        .or_else(|| {
+            fs::read_dir(&base)
+                .ok()
+                .and_then(|entries| {
+                    entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .find(|p| {
+                            p.is_file()
+                                && p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| {
+                                        let l = n.to_lowercase();
+                                        l.starts_with("ggml-") && l.ends_with(".bin")
+                                    })
+                                && fs::metadata(p).is_ok_and(|m| m.len() > 0)
+                        })
+                })
+        })
+        .ok_or("Không tìm thấy model Whisper (.bin) trong thư mục đã chọn.")?;
 
     let python_exe = find_first_matching(&base.join("python"), "python.exe", 3)
         .or_else(|| find_first_matching(&base, "python.exe", 2));
@@ -1617,7 +1958,7 @@ pub fn import_pack(root: &Path, selected: &Path) -> Outcome<VoicePack> {
         find_first_matching(
             &hf.join("hub/models--pnnbao-ump--VieNeu-TTS-v3-Turbo"),
             "vieneu_prefill.onnx",
-            4,
+            6,
         )
         .and_then(|f| f.parent().map(Path::to_path_buf))
     });
@@ -1625,7 +1966,7 @@ pub fn import_pack(root: &Path, selected: &Path) -> Outcome<VoicePack> {
         find_first_matching(
             &hf.join("hub/models--OpenMOSS-Team--MOSS-Audio-Tokenizer-Nano-ONNX"),
             "moss_audio_tokenizer_decode_full.onnx",
-            4,
+            6,
         )
         .and_then(|f| f.parent().map(Path::to_path_buf))
     });
@@ -1633,10 +1974,15 @@ pub fn import_pack(root: &Path, selected: &Path) -> Outcome<VoicePack> {
     let piper_vi = [
         base.join("tts/vi_VN-vais1000-medium.onnx"),
         base.join("vi_VN-vais1000-medium.onnx"),
+        root.join("voice/piper/vi_VN-vais1000-medium.onnx"),
     ]
     .into_iter()
     .find(|p| p.is_file());
-    let piper_en = find_first_matching(&base.join("tts"), "en_US-lessac-medium.onnx", 2);
+    let piper_en = find_first_matching(&base.join("tts"), "en_US-lessac-medium.onnx", 2)
+        .or_else(|| {
+            let p = root.join("voice/piper/en_US-lessac-medium.onnx");
+            p.is_file().then_some(p)
+        });
 
     let voice_dir = root.join("voice");
     fs::create_dir_all(&voice_dir).map_err(|e| e.to_string())?;
@@ -1682,21 +2028,26 @@ fn encode_base64(input: &[u8]) -> String {
 }
 
 pub fn list_local_stt_models(root: &Path) -> Vec<String> {
-    let Some(pack) = load_pack(root) else {
-        return Vec::new();
-    };
-    let Some(dir) = pack.stt_model.parent() else {
-        return Vec::new();
-    };
+    let mut dirs = vec![root.join("voice/models")];
+    if let Some(pack) = load_pack(root) {
+        if let Some(dir) = pack.stt_model.parent() {
+            if !dirs.iter().any(|d| d == dir) {
+                dirs.push(dir.to_path_buf());
+            }
+        }
+    }
     let mut models = Vec::new();
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    let lower = name.to_lowercase();
-                    if lower.ends_with(".bin") {
-                        models.push(name.to_owned());
+    for dir in dirs {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() && fs::metadata(&p).is_ok_and(|m| m.len() > 0) {
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        if name.to_lowercase().ends_with(".bin")
+                            && !models.iter().any(|existing: &String| existing.eq_ignore_ascii_case(name))
+                        {
+                            models.push(name.to_owned());
+                        }
                     }
                 }
             }
@@ -1730,10 +2081,648 @@ pub fn resolve_oww_dir(root: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|d| is_valid_oww_dir(d))
 }
 
+#[derive(Clone, Debug)]
+pub struct PythonTtsRuntime {
+    pub python_exe: PathBuf,
+    pub python_paths: Vec<PathBuf>,
+    pub hf_home: Option<PathBuf>,
+    pub vieneu_onnx_dir: Option<PathBuf>,
+    pub vieneu_codec_dir: Option<PathBuf>,
+    pub piper_vi: Option<PathBuf>,
+    pub piper_en: Option<PathBuf>,
+}
+
+impl PythonTtsRuntime {
+    pub fn has_vieneu(&self) -> bool {
+        self.vieneu_onnx_dir.as_ref().is_some_and(|d| d.is_dir()) && !self.python_paths.is_empty()
+    }
+}
+
+pub fn discover_vieneu_runtime(root: &Path) -> Option<PythonTtsRuntime> {
+    if let Some(pack) = load_pack(root) {
+        if let Some(py) = pack.python_exe.filter(|p| p.is_file()) {
+            let has_vieneu = pack
+                .vieneu_onnx_dir
+                .as_ref()
+                .is_some_and(|d| d.is_dir())
+                && !pack.python_paths.is_empty();
+            if has_vieneu || pack.piper_vi.is_some() || pack.piper_en.is_some() {
+                return Some(PythonTtsRuntime {
+                    python_exe: py,
+                    python_paths: pack.python_paths,
+                    hf_home: pack.hf_home,
+                    vieneu_onnx_dir: pack.vieneu_onnx_dir,
+                    vieneu_codec_dir: pack.vieneu_codec_dir,
+                    piper_vi: pack.piper_vi.or_else(|| find_piper_standalone_model(root, "vi")),
+                    piper_en: pack.piper_en.or_else(|| find_piper_standalone_model(root, "en")),
+                });
+            }
+        }
+    }
+
+    #[cfg(not(test))]
+    {
+        let mut bases = vec![root.join("voice")];
+        if let Ok(cwd) = std::env::current_dir() {
+            bases.push(cwd.join(".local"));
+            if let Some(parent) = cwd.parent() {
+                bases.push(parent.join(".local"));
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            for ancestor in exe.ancestors().take(6) {
+                bases.push(ancestor.join(".local"));
+            }
+        }
+        for base in bases {
+            let Some(python_exe) = find_first_matching(&base.join("python"), "python.exe", 3) else {
+                continue;
+            };
+            let mut python_paths = Vec::new();
+            for dep in ["vieneu-deps", "tts-deps"] {
+                let candidate = base.join(dep);
+                if candidate.is_dir() {
+                    python_paths.push(candidate);
+                }
+            }
+            if python_paths.is_empty() {
+                continue;
+            }
+            let hf_home = base.join("hf").is_dir().then(|| base.join("hf"));
+            let vieneu_onnx_dir = hf_home.as_ref().and_then(|hf| {
+                find_first_matching(
+                    &hf.join("hub/models--pnnbao-ump--VieNeu-TTS-v3-Turbo"),
+                    "vieneu_prefill.onnx",
+                    6,
+                )
+                .and_then(|f| f.parent().map(Path::to_path_buf))
+            });
+            let vieneu_codec_dir = hf_home.as_ref().and_then(|hf| {
+                find_first_matching(
+                    &hf.join("hub/models--OpenMOSS-Team--MOSS-Audio-Tokenizer-Nano-ONNX"),
+                    "moss_audio_tokenizer_decode_full.onnx",
+                    6,
+                )
+                .and_then(|f| f.parent().map(Path::to_path_buf))
+            });
+            if vieneu_onnx_dir.is_some() {
+                return Some(PythonTtsRuntime {
+                    python_exe,
+                    python_paths,
+                    hf_home,
+                    vieneu_onnx_dir,
+                    vieneu_codec_dir,
+                    piper_vi: find_piper_standalone_model(root, "vi"),
+                    piper_en: find_piper_standalone_model(root, "en"),
+                });
+            }
+        }
+    }
+
+    None
+}
+
+pub fn resolve_oww_python(root: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
+    if let Some(pack) = load_pack(root) {
+        if let Some(py) = pack.python_exe.filter(|p| p.is_file()) {
+            return Some((py, pack.python_paths));
+        }
+    }
+    if let Some(managed_py) = find_first_matching(&root.join("voice/python"), "python.exe", 3) {
+        let mut paths = Vec::new();
+        for dep in ["vieneu-deps", "tts-deps"] {
+            let p = root.join("voice").join(dep);
+            if p.is_dir() {
+                paths.push(p);
+            }
+        }
+        return Some((managed_py, paths));
+    }
+    #[cfg(not(test))]
+    {
+        let mut bases = Vec::new();
+        if let Ok(cwd) = std::env::current_dir() {
+            bases.push(cwd.join(".local"));
+            if let Some(parent) = cwd.parent() {
+                bases.push(parent.join(".local"));
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            for ancestor in exe.ancestors().take(6) {
+                bases.push(ancestor.join(".local"));
+            }
+        }
+        for base in bases {
+            if let Some(py_exe) = find_first_matching(&base.join("python"), "python.exe", 3) {
+                let mut paths = Vec::new();
+                for dep in ["vieneu-deps", "tts-deps"] {
+                    let p = base.join(dep);
+                    if p.is_dir() {
+                        paths.push(p);
+                    }
+                }
+                if !paths.is_empty() {
+                    return Some((py_exe, paths));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn is_oww_runnable(root: &Path) -> bool {
+    resolve_oww_dir(root).is_some() && resolve_oww_python(root).is_some()
+}
+
+pub fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(meta) = fs::metadata(path) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            total = total.saturating_add(dir_size_bytes(&entry.path()));
+        }
+    }
+    total
+}
+
+fn resolve_model_file_on_disk(root: &Path, pack: Option<&VoicePack>, filename: &str) -> Option<PathBuf> {
+    let managed = root.join("voice/models").join(filename);
+    if managed.is_file() && fs::metadata(&managed).is_ok_and(|m| m.len() > 0) {
+        return Some(managed);
+    }
+    if let Some(dir) = pack.and_then(|p| p.stt_model.parent()) {
+        let p = dir.join(filename);
+        if p.is_file() && fs::metadata(&p).is_ok_and(|m| m.len() > 0) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn resolve_active_stt_model_name(root: &Path, pack: Option<&VoicePack>, settings: &VoiceSettings) -> String {
+    let Some(p) = pack else {
+        return String::new();
+    };
+    let force_cpu = settings.stt_backend == "cpu"
+        || (settings.stt_backend != "vulkan" && !is_whisper_vulkan_ready(root));
+    let chosen = VoiceEngine::resolve_local_model_path(root, p, force_cpu, &settings.stt_local_model);
+    chosen
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_owned()
+}
+
+pub fn voice_pack_summary(root: &Path, settings: &VoiceSettings) -> VoicePackSummary {
+    let pack = load_pack(root);
+    let stt_ready = pack.is_some();
+    let vulkan_ready = is_whisper_vulkan_ready(root);
+    let stt_runtime = if !stt_ready {
+        if vulkan_ready { "vulkan" } else { "none" }
+    } else if vulkan_ready {
+        "vulkan"
+    } else {
+        "cpu"
+    }
+    .to_owned();
+    let active_stt_model = resolve_active_stt_model_name(root, pack.as_ref(), settings);
+    let piper = piper_standalone_status(root);
+    let py_rt = discover_vieneu_runtime(root);
+    let python_tts_ready = py_rt.is_some()
+        || pack
+            .as_ref()
+            .is_some_and(|p| p.python_exe.as_ref().is_some_and(|e| e.is_file()));
+    let vieneu_ready = py_rt.as_ref().is_some_and(PythonTtsRuntime::has_vieneu);
+    let oww_models_ready = resolve_oww_dir(root).is_some();
+    let oww_runnable = oww_models_ready && resolve_oww_python(root).is_some();
+    let managed_voice_dir = root.join("voice");
+    let imported_source = pack.as_ref().and_then(|p| {
+        if p.whisper_server.starts_with(&managed_voice_dir)
+            && p.stt_model.starts_with(&managed_voice_dir)
+        {
+            None
+        } else {
+            p.stt_model
+                .parent()
+                .and_then(Path::parent)
+                .or_else(|| p.stt_model.parent())
+                .map(|d| d.to_string_lossy().into_owned())
+        }
+    });
+    let total_managed_bytes = dir_size_bytes(&managed_voice_dir);
+
+    VoicePackSummary {
+        stt_ready,
+        stt_runtime,
+        active_stt_model,
+        python_tts_ready,
+        vieneu_ready,
+        piper_vi_ready: piper.has_vi,
+        piper_en_ready: piper.has_en,
+        oww_models_ready,
+        oww_runnable,
+        imported_source,
+        total_managed_bytes,
+    }
+}
+
+pub fn voice_components(root: &Path, settings: &VoiceSettings) -> Vec<VoiceComponentView> {
+    let pack = load_pack(root);
+    let managed_voice = root.join("voice");
+    let active_model_name = resolve_active_stt_model_name(root, pack.as_ref(), settings);
+    let vulkan_installed = is_whisper_vulkan_ready(root);
+    let vk_managed_dir = managed_voice.join("whisper_vulkan");
+    let vk_bytes = vk_managed_dir.is_dir().then(|| dir_size_bytes(&vk_managed_dir));
+    let vk_active = vulkan_installed && settings.stt_backend != "cpu";
+
+    let vk_path = if vk_managed_dir.is_dir() {
+        Some(crate::resources::clean_display_path(&vk_managed_dir))
+    } else {
+        vulkan_installed
+            .then(|| pack.as_ref().map(|p| crate::resources::clean_display_path(&p.whisper_server)))
+            .flatten()
+    };
+
+    let mut out = Vec::with_capacity(8);
+    out.push(VoiceComponentView {
+        id: "whisper_vulkan_gpu".into(),
+        group: "stt_runtime".into(),
+        name: "Whisper Runtime GPU Vulkan".into(),
+        subtitle: "Tăng tốc NVIDIA / AMD / Intel".into(),
+        description: "Thay runtime CPU mặc định bằng bản hỗ trợ GPU Vulkan (tự dự phòng CPU nếu thiếu VRAM).".into(),
+        size_label: "~28 MB".into(),
+        disk_bytes: vk_bytes,
+        filename: "whisper-server.exe".into(),
+        installed: vulkan_installed,
+        active: vk_active,
+        removable: vk_managed_dir.is_dir(),
+        note: if vulkan_installed && !vk_managed_dir.is_dir() {
+            "Đang dùng từ thư mục gói cục bộ".into()
+        } else {
+            String::new()
+        },
+        path: vk_path,
+    });
+
+    let stt_specs = [
+        (
+            "whisper_small_q5",
+            "ggml-small-q5_1.bin",
+            "Whisper Small Q5_1",
+            "Nhẹ & nhanh cho mọi máy · CPU tốt",
+            "Phù hợp máy văn phòng, chế độ Tiết kiệm VRAM hoặc CPU thuần.",
+            "~190 MB",
+        ),
+        (
+            "whisper_turbo_q5",
+            "ggml-large-v3-turbo-q5_0.bin",
+            "Whisper Large v3 Turbo Q5_0",
+            "Cân bằng tốc độ & độ chính xác",
+            "Đa số máy dùng hàng ngày: nhận diện tiếng Việt–Anh nhanh và ổn định.",
+            "~574 MB",
+        ),
+        (
+            "whisper_turbo_q8",
+            "ggml-large-v3-turbo-q8_0.bin",
+            "Whisper Large v3 Turbo Q8_0",
+            "Nhanh & nét · Ít sai dấu tiếng Việt",
+            "Chất lượng gần tương đương Large v3 nhưng phản hồi nhanh hơn đáng kể trên GPU.",
+            "~874 MB",
+        ),
+        (
+            "whisper_large_v3_q5",
+            "ggml-large-v3-q5_0.bin",
+            "Whisper Large v3 Q5_0",
+            "Chuẩn song ngữ Việt–Anh nhất",
+            "Độ chính xác cao nhất cho câu dài, thuật ngữ kỹ thuật Anh–Việt (khuyên dùng GPU).",
+            "~1,08 GB",
+        ),
+    ];
+    for (id, fname, name, subtitle, desc, size_label) in stt_specs {
+        let on_disk = resolve_model_file_on_disk(root, pack.as_ref(), fname);
+        let disk_bytes = on_disk.as_ref().and_then(|p| fs::metadata(p).ok().map(|m| m.len()));
+        let managed_file = managed_voice.join("models").join(fname);
+        let in_managed = managed_file.is_file();
+        let active = on_disk.is_some() && active_model_name.eq_ignore_ascii_case(fname);
+        out.push(VoiceComponentView {
+            id: id.into(),
+            group: "stt_model".into(),
+            name: name.into(),
+            subtitle: subtitle.into(),
+            description: desc.into(),
+            size_label: size_label.into(),
+            disk_bytes,
+            filename: fname.into(),
+            installed: on_disk.is_some(),
+            active,
+            removable: in_managed,
+            note: if on_disk.is_some() && !in_managed {
+                "Từ gói cục bộ (chỉ gỡ ở thư mục nguồn)".into()
+            } else {
+                String::new()
+            },
+            path: on_disk
+                .as_ref()
+                .map(|p| crate::resources::clean_display_path(p)),
+        });
+    }
+
+    let piper_dir = managed_voice.join("piper");
+    let py_rt = discover_vieneu_runtime(root);
+    let vieneu_installed = py_rt.as_ref().is_some_and(PythonTtsRuntime::has_vieneu);
+    let vieneu_active = vieneu_installed
+        && settings.voice_vi != "Piper (Nhẹ)"
+        && matches!(settings.tts_provider.as_str(), "auto" | "local_python");
+    let vieneu_dir = py_rt.as_ref().and_then(|rt| rt.vieneu_onnx_dir.as_ref());
+    out.push(VoiceComponentView {
+        id: "vieneu_python".into(),
+        group: "tts".into(),
+        name: "VieNeu-TTS v3 Turbo (Python cục bộ)".into(),
+        subtitle: "5 giọng Việt (Hải Đăng, Thiện Minh, Trúc Ly, Mai Anh, Thùy Dung)".into(),
+        description: "Bộ tổng hợp giọng nói tiếng Việt đa giọng đọc (Nam/Nữ) từ gói Python cục bộ.".into(),
+        size_label: "Gói cục bộ".into(),
+        disk_bytes: if vieneu_installed {
+            vieneu_dir.map(|d| dir_size_bytes(d))
+        } else {
+            None
+        },
+        filename: "vieneu_prefill.onnx".into(),
+        installed: vieneu_installed,
+        active: vieneu_active,
+        removable: false,
+        note: if vieneu_installed {
+            String::new()
+        } else {
+            "Chưa liên kết gói VieNeu Python — bấm “Tự nhận gói cục bộ” hoặc “Chọn thư mục gói” nếu bạn có thư mục .local.".into()
+        },
+        path: if vieneu_installed {
+            vieneu_dir.map(|d| crate::resources::clean_display_path(d))
+        } else {
+            None
+        },
+    });
+
+    let piper_vi_path = find_piper_standalone_model(root, "vi");
+    let piper_vi_installed = piper_vi_path.is_some();
+    let piper_vi_managed = has_piper_model_pair(&piper_dir.join("vi_VN-vais1000-medium.onnx"));
+    let piper_vi_bytes = if piper_vi_managed {
+        Some(
+            fs::metadata(piper_dir.join("vi_VN-vais1000-medium.onnx"))
+                .map(|m| m.len())
+                .unwrap_or(0),
+        )
+    } else {
+        None
+    };
+    out.push(VoiceComponentView {
+        id: "piper_vi_standalone".into(),
+        group: "tts".into(),
+        name: "Giọng Việt Piper Standalone".into(),
+        subtitle: "vi_VN-vais1000-medium (Giọng nữ) · Offline 100%".into(),
+        description: "Chạy độc lập bằng piper.exe trên mọi máy Windows sạch, không cần cài Python.".into(),
+        size_label: "~75 MB".into(),
+        disk_bytes: piper_vi_bytes,
+        filename: "vi_VN-vais1000-medium.onnx".into(),
+        installed: piper_vi_installed,
+        active: piper_vi_installed
+            && (settings.tts_provider == "piper_standalone"
+                || (settings.tts_provider == "auto"
+                    && (!vieneu_installed || settings.voice_vi == "Piper (Nhẹ)"))),
+        removable: piper_vi_managed,
+        note: if piper_vi_installed && !piper_vi_managed {
+            "Đang dùng từ gói cục bộ".into()
+        } else {
+            String::new()
+        },
+        path: piper_vi_path
+            .as_ref()
+            .map(|p| crate::resources::clean_display_path(p)),
+    });
+
+    let piper_en_path = find_piper_standalone_model(root, "en");
+    let piper_en_installed = piper_en_path.is_some();
+    let piper_en_managed = has_piper_model_pair(&piper_dir.join("en_US-lessac-medium.onnx"));
+    let piper_en_bytes = if piper_en_managed {
+        Some(
+            fs::metadata(piper_dir.join("en_US-lessac-medium.onnx"))
+                .map(|m| m.len())
+                .unwrap_or(0),
+        )
+    } else {
+        None
+    };
+    out.push(VoiceComponentView {
+        id: "piper_en_standalone".into(),
+        group: "tts".into(),
+        name: "Giọng Anh Piper Standalone".into(),
+        subtitle: "en_US-lessac-medium · Offline 100%".into(),
+        description: "Giọng đọc tiếng Anh tự nhiên không cần Python (chọn “Piper English” ở mục Giọng tiếng Anh).".into(),
+        size_label: "~65 MB".into(),
+        disk_bytes: piper_en_bytes,
+        filename: "en_US-lessac-medium.onnx".into(),
+        installed: piper_en_installed,
+        active: piper_en_installed && settings.voice_en == "Piper English",
+        removable: piper_en_managed,
+        note: if piper_en_installed && !piper_en_managed {
+            "Đang dùng từ gói cục bộ".into()
+        } else {
+            String::new()
+        },
+        path: piper_en_path
+            .as_ref()
+            .map(|p| crate::resources::clean_display_path(p)),
+    });
+
+    let oww_dir = resolve_oww_dir(root);
+    let oww_runnable = oww_dir.is_some() && resolve_oww_python(root).is_some();
+    let oww_managed = is_valid_oww_dir(&managed_voice.join("oww"));
+    let oww_bytes = oww_managed.then(|| dir_size_bytes(&managed_voice.join("oww")));
+    out.push(VoiceComponentView {
+        id: "openwakeword".into(),
+        group: "wake".into(),
+        name: "openWakeWord ONNX (Hey Jarvis)".into(),
+        subtitle: if oww_runnable {
+            "Sẵn sàng (<80ms · CPU <1%)".into()
+        } else if oww_dir.is_some() {
+            "Thiếu Python onnxruntime — tự dùng Whisper".into()
+        } else {
+            "Nhẹ · Yêu cầu Python onnxruntime".into()
+        },
+        description: "3 mô hình ONNX nhận diện “Hey Jarvis” siêu nhẹ. Nếu chưa có Python runtime, Jarvis tự dùng Whisper thay thế.".into(),
+        size_label: "~3,6 MB".into(),
+        disk_bytes: oww_bytes,
+        filename: "hey_jarvis_v0.1.onnx".into(),
+        installed: oww_dir.is_some(),
+        active: settings.wake_word && oww_runnable && settings.wake_engine != "whisper",
+        removable: oww_managed,
+        note: if oww_dir.is_some() && !oww_runnable {
+            "Cần nhập gói có Python + onnxruntime để kích hoạt OWW; chế độ Tự động vẫn dùng Whisper bình thường.".into()
+        } else {
+            String::new()
+        },
+        path: oww_dir
+            .as_ref()
+            .map(|p| crate::resources::clean_display_path(p)),
+    });
+
+    out
+}
+
+pub fn remove_component(root: &Path, component: &str) -> Outcome<String> {
+    let voice_dir = root.join("voice");
+    let pack_path = voice_dir.join("pack.json");
+    let mut existing_pack = fs::read(&pack_path)
+        .ok()
+        .and_then(|d| serde_json::from_slice::<VoicePack>(&d).ok());
+
+    if component == "whisper_vulkan_gpu" {
+        let vk_dir = voice_dir.join("whisper_vulkan");
+        if vk_dir.is_dir() {
+            fs::remove_dir_all(&vk_dir).map_err(|e| e.to_string())?;
+        }
+        if let Some(ref mut pack) = existing_pack {
+            if pack.whisper_server.starts_with(&vk_dir) {
+                let cpu_exe = voice_dir.join("whisper/whisper-server.exe");
+                if cpu_exe.is_file() {
+                    pack.whisper_server = cpu_exe;
+                    crate::write_json(&pack_path, pack)?;
+                } else {
+                    let _ = fs::remove_file(&pack_path);
+                }
+            }
+        }
+        return Ok("Đã gỡ runtime Whisper GPU Vulkan.".into());
+    }
+
+    if component == "whisper_cpu_runtime" {
+        let cpu_dir = voice_dir.join("whisper");
+        if cpu_dir.is_dir() {
+            fs::remove_dir_all(&cpu_dir).map_err(|e| e.to_string())?;
+        }
+        if let Some(ref mut pack) = existing_pack {
+            if pack.whisper_server.starts_with(&cpu_dir) {
+                let vk_exe = voice_dir.join("whisper_vulkan/whisper-server.exe");
+                if vk_exe.is_file() {
+                    pack.whisper_server = vk_exe;
+                    crate::write_json(&pack_path, pack)?;
+                } else {
+                    let _ = fs::remove_file(&pack_path);
+                }
+            }
+        }
+        return Ok("Đã gỡ runtime Whisper CPU.".into());
+    }
+
+    if component == "piper_runtime" {
+        let piper_dir = voice_dir.join("piper");
+        if piper_dir.is_dir() {
+            fs::remove_dir_all(&piper_dir).map_err(|e| e.to_string())?;
+        }
+        if let Some(ref mut pack) = existing_pack {
+            let mut changed = false;
+            if pack.piper_vi.as_ref().is_some_and(|p| p.starts_with(&piper_dir)) {
+                pack.piper_vi = None;
+                changed = true;
+            }
+            if pack.piper_en.as_ref().is_some_and(|p| p.starts_with(&piper_dir)) {
+                pack.piper_en = None;
+                changed = true;
+            }
+            if changed {
+                let _ = crate::write_json(&pack_path, pack);
+            }
+        }
+        return Ok("Đã gỡ runtime Piper Standalone và các giọng Piper đi kèm.".into());
+    }
+
+    if component == "openwakeword" {
+        let oww_dir = voice_dir.join("oww");
+        if oww_dir.is_dir() {
+            fs::remove_dir_all(&oww_dir).map_err(|e| e.to_string())?;
+        }
+        return Ok("Đã gỡ bộ mô hình openWakeWord ONNX.".into());
+    }
+
+    if component == "piper_vi_standalone" || component == "piper_en_standalone" {
+        let piper_dir = voice_dir.join("piper");
+        let stem = if component == "piper_en_standalone" {
+            "en_US-lessac-medium.onnx"
+        } else {
+            "vi_VN-vais1000-medium.onnx"
+        };
+        let _ = fs::remove_file(piper_dir.join(stem));
+        let _ = fs::remove_file(piper_dir.join(format!("{stem}.json")));
+        if let Some(ref mut pack) = existing_pack {
+            if component == "piper_en_standalone" {
+                pack.piper_en = None;
+            } else {
+                pack.piper_vi = None;
+            }
+            let _ = crate::write_json(&pack_path, pack);
+        }
+        let has_any_piper = has_piper_model_pair(&piper_dir.join("vi_VN-vais1000-medium.onnx"))
+            || has_piper_model_pair(&piper_dir.join("en_US-lessac-medium.onnx"));
+        if !has_any_piper && piper_dir.is_dir() {
+            let _ = fs::remove_dir_all(&piper_dir);
+        }
+        return Ok(if component == "piper_en_standalone" {
+            "Đã gỡ giọng tiếng Anh Piper Standalone.".into()
+        } else {
+            "Đã gỡ giọng tiếng Việt Piper Standalone.".into()
+        });
+    }
+
+    let (fname, label) = if let Some((f, l)) = stt_model_catalog_spec(component) {
+        (f.to_owned(), l.to_owned())
+    } else if component.ends_with(".bin")
+        && !component.contains('/')
+        && !component.contains('\\')
+        && !component.contains("..")
+    {
+        (component.to_owned(), component.to_owned())
+    } else {
+        return Err("Thành phần giọng nói không hợp lệ.".into());
+    };
+
+    let models_dir = voice_dir.join("models");
+    let target = models_dir.join(&fname);
+    if !target.is_file() {
+        return Err("Model này nằm ở thư mục ngoài hoặc chưa được tải về thư mục Jarvis.".into());
+    }
+    fs::remove_file(&target).map_err(|e| e.to_string())?;
+
+    if let Some(ref mut pack) = existing_pack {
+        if pack.stt_model == target || !pack.stt_model.is_file() {
+            let next = find_nonempty_stt_in_dir(&models_dir).or_else(|| {
+                pack.stt_model
+                    .parent()
+                    .filter(|d| *d != models_dir.as_path())
+                    .and_then(find_nonempty_stt_in_dir)
+            });
+            if let Some(replacement) = next {
+                pack.stt_model = replacement;
+                crate::write_json(&pack_path, pack)?;
+            } else {
+                let _ = fs::remove_file(&pack_path);
+            }
+        }
+    }
+
+    Ok(format!("Đã gỡ model {label} ({fname})."))
+}
+
 struct WhisperDaemon {
     child: Child,
     port: u16,
-    backend: String,
+    effective_cpu: bool,
     model_path: PathBuf,
 }
 
@@ -1778,6 +2767,7 @@ pub struct VoiceEngine {
     tts: Mutex<Option<TtsDaemon>>,
     oww: Mutex<Option<OwwDaemon>>,
     last_used_ms: AtomicU64,
+    gpu_fallback_active: AtomicBool,
     pub playback: Arc<PlaybackManager>,
     pub recording_active: AtomicBool,
     pub stop_recording_flag: AtomicBool,
@@ -1793,6 +2783,7 @@ impl Default for VoiceEngine {
             tts: Mutex::new(None),
             oww: Mutex::new(None),
             last_used_ms: AtomicU64::new(0),
+            gpu_fallback_active: AtomicBool::new(false),
             playback: Arc::new(PlaybackManager::default()),
             recording_active: AtomicBool::new(false),
             stop_recording_flag: AtomicBool::new(false),
@@ -1809,6 +2800,7 @@ impl VoiceEngine {
     }
 
     pub fn stop_daemons(&self) {
+        self.gpu_fallback_active.store(false, Ordering::SeqCst);
         let _ = self.whisper.lock().unwrap().take();
         let _ = self.tts.lock().unwrap().take();
         let _ = self.oww.lock().unwrap().take();
@@ -1845,56 +2837,80 @@ impl VoiceEngine {
 
     pub fn warmup_whisper(&self, root: &Path, backend: &str, local_model: &str) {
         if let Some(pack) = load_pack(root) {
-            let _ = self.ensure_whisper(&pack, backend, local_model);
+            let _ = self.ensure_whisper(root, &pack, backend, local_model);
         }
     }
 
-    fn resolve_local_model_path(pack: &VoicePack, force_cpu: bool, requested: &str) -> PathBuf {
+    fn resolve_local_model_path(
+        root: &Path,
+        pack: &VoicePack,
+        force_cpu: bool,
+        requested: &str,
+    ) -> PathBuf {
         let requested = requested.trim();
-        if let Some(dir) = pack.stt_model.parent() {
-            if !requested.is_empty() {
-                let candidate = dir.join(requested);
-                if candidate.is_file() {
-                    return candidate;
+        let managed_models = root.join("voice/models");
+        let find_model = |fname: &str| -> Option<PathBuf> {
+            let p1 = managed_models.join(fname);
+            if p1.is_file() && fs::metadata(&p1).is_ok_and(|m| m.len() > 0) {
+                return Some(p1);
+            }
+            if let Some(dir) = pack.stt_model.parent() {
+                let p2 = dir.join(fname);
+                if p2.is_file() && fs::metadata(&p2).is_ok_and(|m| m.len() > 0) {
+                    return Some(p2);
                 }
             }
-            if force_cpu {
-                let small = dir.join("ggml-small-q5_1.bin");
-                if small.is_file() {
-                    return small;
-                }
-            } else {
-                for preferred in [
-                    "ggml-large-v3-q8_0.bin",
-                    "ggml-large-v3-q5_0.bin",
-                    "ggml-phowhisper-large-q8_0.bin",
-                    "ggml-large-v3-turbo-q8_0.bin",
-                    "ggml-large-v3-turbo-q5_0.bin",
-                ] {
-                    let p = dir.join(preferred);
-                    if p.is_file() {
-                        return p;
-                    }
+            None
+        };
+
+        if !requested.is_empty() {
+            if let Some(found) = find_model(requested) {
+                return found;
+            }
+        }
+        if force_cpu {
+            if let Some(small) = find_model("ggml-small-q5_1.bin") {
+                return small;
+            }
+        } else {
+            for preferred in PREFERRED_STT_MODELS {
+                if let Some(found) = find_model(preferred) {
+                    return found;
                 }
             }
         }
         pack.stt_model.clone()
     }
 
-    fn ensure_whisper(&self, pack: &VoicePack, backend: &str, local_model: &str) -> Outcome<u16> {
+    fn ensure_whisper(
+        &self,
+        root: &Path,
+        pack: &VoicePack,
+        backend: &str,
+        local_model: &str,
+    ) -> Outcome<u16> {
         self.touch();
-        let wanted_cpu = backend == "cpu";
-        let wanted_model = Self::resolve_local_model_path(pack, wanted_cpu, local_model);
+        let vulkan_ready = is_whisper_vulkan_ready(root);
+        let effective_cpu = backend == "cpu"
+            || (backend != "vulkan"
+                && (self.gpu_fallback_active.load(Ordering::SeqCst) || !vulkan_ready));
+        let wanted_model = Self::resolve_local_model_path(root, pack, effective_cpu, local_model);
         let mut guard = self.whisper.lock().unwrap();
         if let Some(daemon) = guard.as_mut() {
             if matches!(daemon.child.try_wait(), Ok(None))
-                && daemon.backend == backend
+                && daemon.effective_cpu == effective_cpu
                 && daemon.model_path == wanted_model
             {
                 return Ok(daemon.port);
             }
             let _ = guard.take();
         }
+
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4)
+            .to_string();
+        let log_path = root.join("voice/whisper-server.log");
 
         let try_spawn = |force_cpu: bool| -> Outcome<WhisperDaemon> {
             let listener =
@@ -1906,7 +2922,7 @@ impl VoiceEngine {
             if let Some(bin_dir) = pack.whisper_server.parent() {
                 cmd.current_dir(bin_dir);
             }
-            let chosen_model = Self::resolve_local_model_path(pack, force_cpu, local_model);
+            let chosen_model = Self::resolve_local_model_path(root, pack, force_cpu, local_model);
             let name_lower = chosen_model
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -1927,9 +2943,9 @@ impl VoiceEngine {
                     "--port",
                     &port.to_string(),
                     "-t",
-                    "6",
+                    &threads,
                     "-l",
-                    "vi",
+                    "auto",
                     "-bs",
                     beam,
                     "-bo",
@@ -1940,50 +2956,67 @@ impl VoiceEngine {
             if force_cpu {
                 cmd.arg("--no-gpu");
             }
+            let _ = fs::create_dir_all(root.join("voice"));
+            let stderr_cfg = fs::File::create(&log_path)
+                .map(Stdio::from)
+                .unwrap_or_else(|_| Stdio::null());
             let mut child = cmd
                 .creation_flags(CREATE_NO_WINDOW)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(stderr_cfg)
                 .spawn()
                 .map_err(|e| format!("Không chạy được whisper-server: {e}"))?;
 
-            let addr = format!("127.0.0.1:{port}");
-            for _ in 0..75 {
-                if std::net::TcpStream::connect_timeout(
-                    &addr.parse().unwrap(),
-                    Duration::from_millis(120),
-                )
-                .is_ok()
-                {
+            let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+            let mut exited_early = false;
+            for _ in 0..150 {
+                if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok() {
                     return Ok(WhisperDaemon {
                         child,
                         port,
-                        backend: backend.to_owned(),
+                        effective_cpu: force_cpu,
                         model_path: chosen_model,
                     });
                 }
                 if !matches!(child.try_wait(), Ok(None)) {
+                    exited_early = true;
                     break;
                 }
                 thread::sleep(Duration::from_millis(200));
             }
             let _ = child.kill();
             let _ = child.wait();
-            Err("whisper-server không phản hồi kịp thời.".into())
+            let tail = fs::read_to_string(&log_path)
+                .ok()
+                .map(|s| {
+                    let lines: Vec<&str> = s.lines().rev().take(4).collect();
+                    lines.into_iter().rev().collect::<Vec<_>>().join(" | ")
+                })
+                .filter(|s| !s.trim().is_empty());
+            let detail = tail
+                .map(|t| {
+                    let brief: String = t.chars().take(260).collect();
+                    format!(" ({brief})")
+                })
+                .unwrap_or_default();
+            if exited_early {
+                Err(format!("whisper-server thoát đột ngột khi nạp model{detail}"))
+            } else {
+                Err(format!("whisper-server không phản hồi kịp thời{detail}"))
+            }
         };
 
-        let daemon = match try_spawn(wanted_cpu) {
+        let daemon = match try_spawn(effective_cpu) {
             Ok(d) => d,
-            Err(first_err) if backend != "cpu" => {
-                if let Some(root_dir) = pack.whisper_server.parent().and_then(Path::parent) {
-                    crate::diagnostics::log_event(
-                        root_dir,
-                        "WARN",
-                        "whisper",
-                        &format!("GPU backend '{backend}' lỗi khởi động ({first_err}), tự động chuyển sang CPU."),
-                    );
-                }
+            Err(first_err) if !effective_cpu => {
+                crate::diagnostics::log_event(
+                    root,
+                    "WARN",
+                    "whisper",
+                    &format!("GPU backend '{backend}' lỗi khởi động ({first_err}), tự động chuyển sang CPU."),
+                );
+                self.gpu_fallback_active.store(true, Ordering::SeqCst);
                 try_spawn(true)?
             }
             Err(e) => return Err(e),
@@ -2039,7 +3072,7 @@ impl VoiceEngine {
             let model_owned = local_model.to_owned();
             let backend_owned = target_backend.to_owned();
             async move {
-                let port = self.ensure_whisper(pack_ref, &backend_owned, &model_owned)?;
+                let port = self.ensure_whisper(root, pack_ref, &backend_owned, &model_owned)?;
                 let url = format!("http://127.0.0.1:{port}/inference");
                 let timeout_secs = if backend_owned == "cpu" { 60 } else { 45 };
                 let response = client_ref
@@ -2087,6 +3120,13 @@ impl VoiceEngine {
                     let _ = guard.take();
                 }
                 if backend != "cpu" {
+                    crate::diagnostics::log_event(
+                        root,
+                        "WARN",
+                        "whisper",
+                        &format!("STT '{backend}' lỗi ({first_err}), thử lại bằng CPU."),
+                    );
+                    self.gpu_fallback_active.store(true, Ordering::SeqCst);
                     send_once("cpu", body).await.map_err(|cpu_err| {
                         format!("{first_err} (Thử lại bằng CPU cũng thất bại: {cpu_err})")
                     })?
@@ -2097,10 +3137,7 @@ impl VoiceEngine {
         };
 
         self.touch();
-        if is_whisper_hallucination(&text) {
-            return Ok(String::new());
-        }
-        Ok(text)
+        Ok(sanitize_stt_text(&text))
     }
 
     pub async fn transcribe_cloud(
@@ -2165,10 +3202,7 @@ impl VoiceEngine {
             .await
             .map_err(|_| "Phản hồi Cloud STT không đúng định dạng JSON.")?;
         let text = payload["text"].as_str().unwrap_or("").trim().to_owned();
-        if is_whisper_hallucination(&text) {
-            return Ok(String::new());
-        }
-        Ok(text)
+        Ok(sanitize_stt_text(&text))
     }
 
     pub fn wait_for_oww_wake(
@@ -2180,11 +3214,8 @@ impl VoiceEngine {
         threshold: f32,
         max_duration: Duration,
     ) -> Outcome<Option<f32>> {
-        let pack = load_pack(root).ok_or("Chưa cài Gói giọng nói.")?;
-        let python_exe = pack
-            .python_exe
-            .as_ref()
-            .ok_or("Gói giọng nói chưa có Python runtime cho openWakeWord.")?;
+        let (python_exe, python_paths) = resolve_oww_python(root)
+            .ok_or("Chưa có Python runtime (onnxruntime) cho openWakeWord.")?;
         let oww_dir = resolve_oww_dir(root)
             .ok_or("Chưa có bộ mô hình openWakeWord ONNX trong .local/wakeword.")?;
 
@@ -2202,11 +3233,10 @@ impl VoiceEngine {
                 let _ = guard.take();
             }
             if guard.is_none() {
-                let mut cmd = Command::new(python_exe);
+                let mut cmd = Command::new(&python_exe);
                 cmd.args(["-X", "utf8", "-u"]).arg(&script_path);
-                if !pack.python_paths.is_empty() {
-                    let joined = pack
-                        .python_paths
+                if !python_paths.is_empty() {
+                    let joined = python_paths
                         .iter()
                         .map(|p| p.to_string_lossy().into_owned())
                         .collect::<Vec<_>>()
@@ -2218,18 +3248,37 @@ impl VoiceEngine {
                     .creation_flags(CREATE_NO_WINDOW)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
+                    .stderr(Stdio::piped())
                     .spawn()
                     .map_err(|e| format!("Không chạy được openWakeWord worker: {e}"))?;
                 let stdin = child.stdin.take().unwrap();
                 let mut stdout = BufReader::new(child.stdout.take().unwrap());
+                let mut stderr_pipe = child.stderr.take();
                 let mut ready = String::new();
-                stdout
-                    .read_line(&mut ready)
-                    .map_err(|e| format!("openWakeWord worker không phản hồi: {e}"))?;
-                if !ready.contains("\"ready\": true") && !ready.contains("\"ready\":true") {
+                if let Err(e) = stdout.read_line(&mut ready) {
                     let _ = child.kill();
-                    return Err(format!("openWakeWord lỗi khởi tạo: {}", ready.trim()));
+                    return Err(format!("openWakeWord worker không phản hồi: {e}"));
+                }
+                if !ready.contains("\"ready\": true") && !ready.contains("\"ready\":true") {
+                    let mut err_detail = String::new();
+                    if let Some(ref mut se) = stderr_pipe {
+                        let _ = se.read_to_string(&mut err_detail);
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let tail: String = err_detail
+                        .lines()
+                        .last()
+                        .unwrap_or("")
+                        .chars()
+                        .take(180)
+                        .collect();
+                    let extra = if tail.is_empty() {
+                        ready.trim().to_owned()
+                    } else {
+                        tail
+                    };
+                    return Err(format!("openWakeWord lỗi khởi tạo: {extra}"));
                 }
                 *guard = Some(OwwDaemon {
                     child,
@@ -2421,33 +3470,35 @@ impl VoiceEngine {
         }
         self.touch();
 
-        let try_local_python = |allow_sapi_inside_worker: bool| -> Outcome<bool> {
-            let Some(pack) = load_pack(root) else {
-                return Ok(false);
+        let try_local_python = |allow_sapi_inside_worker: bool| -> Outcome<Option<&'static str>> {
+            let Some(rt) = discover_vieneu_runtime(root) else {
+                return Ok(None);
             };
-            let Some(python_exe) = &pack.python_exe else {
-                return Ok(false);
-            };
-            if !python_exe.is_file() {
-                return Ok(false);
-            }
-            let has_vieneu = pack.vieneu_onnx_dir.is_some() && !pack.python_paths.is_empty();
-            let has_piper_vi = pack.piper_vi.as_ref().is_some_and(|p| p.is_file());
-            let has_piper_en = pack.piper_en.as_ref().is_some_and(|p| p.is_file());
+            let has_vieneu = rt.has_vieneu();
+            let has_piper_vi = rt.piper_vi.as_ref().is_some_and(|p| p.is_file());
+            let has_piper_en = rt.piper_en.as_ref().is_some_and(|p| p.is_file());
             if !allow_sapi_inside_worker {
+                if lang == "vi"
+                    && voice_name == "Piper (Nhẹ)"
+                    && find_piper_standalone_exe(root).is_some()
+                    && find_piper_standalone_model(root, "vi").is_some()
+                {
+                    return Ok(None);
+                }
+                if lang == "en" && voice_name == "English (Windows)" {
+                    return Ok(None);
+                }
                 if lang == "vi" && !has_vieneu && !has_piper_vi {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 if lang == "en" && voice_name == "Piper English" && !has_piper_en {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
 
             let script_path = root.join("voice/tts_worker.py");
-            if !script_path.is_file() {
-                let _ = fs::create_dir_all(root.join("voice"));
-                let _ = fs::write(&script_path, TTS_WORKER_SCRIPT);
-            }
+            let _ = fs::create_dir_all(root.join("voice"));
+            let _ = fs::write(&script_path, TTS_WORKER_SCRIPT);
             let mut guard = self.tts.lock().unwrap();
             if guard
                 .as_mut()
@@ -2458,15 +3509,15 @@ impl VoiceEngine {
             if guard.is_none() {
                 let cfg = json!({
                     "has_vieneu": has_vieneu,
-                    "vieneu_onnx_dir": pack.vieneu_onnx_dir,
-                    "vieneu_codec_dir": pack.vieneu_codec_dir,
-                    "piper_vi": pack.piper_vi,
-                    "piper_en": pack.piper_en,
+                    "vieneu_onnx_dir": rt.vieneu_onnx_dir,
+                    "vieneu_codec_dir": rt.vieneu_codec_dir,
+                    "piper_vi": rt.piper_vi,
+                    "piper_en": rt.piper_en,
                 });
-                let mut cmd = Command::new(python_exe);
+                let mut cmd = Command::new(&rt.python_exe);
                 cmd.args(["-X", "utf8", "-u"]).arg(&script_path);
-                if !pack.python_paths.is_empty() {
-                    let joined = pack
+                if !rt.python_paths.is_empty() {
+                    let joined = rt
                         .python_paths
                         .iter()
                         .map(|p| p.to_string_lossy().into_owned())
@@ -2474,7 +3525,7 @@ impl VoiceEngine {
                         .join(";");
                     cmd.env("PYTHONPATH", joined);
                 }
-                if let Some(hf) = &pack.hf_home {
+                if let Some(hf) = &rt.hf_home {
                     cmd.env("HF_HOME", hf);
                     cmd.env("HF_HUB_OFFLINE", "1");
                 }
@@ -2483,15 +3534,46 @@ impl VoiceEngine {
                     .creation_flags(CREATE_NO_WINDOW)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
+                    .stderr(Stdio::piped())
                     .spawn()
                     .map_err(|e| format!("Không chạy được worker giọng đọc: {e}"))?;
                 let stdin = child.stdin.take().unwrap();
                 let mut stdout = BufReader::new(child.stdout.take().unwrap());
+                let mut stderr_pipe = child.stderr.take();
                 let mut ready_line = String::new();
-                stdout
-                    .read_line(&mut ready_line)
-                    .map_err(|e| format!("Worker giọng đọc không phản hồi: {e}"))?;
+                if let Err(e) = stdout.read_line(&mut ready_line) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("Worker giọng đọc không phản hồi: {e}"));
+                }
+                if !ready_line.contains("\"ready\"") {
+                    let mut err_detail = String::new();
+                    if let Some(ref mut se) = stderr_pipe {
+                        let _ = se.read_to_string(&mut err_detail);
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let tail: String = err_detail
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("")
+                        .trim()
+                        .chars()
+                        .take(180)
+                        .collect();
+                    let extra = if tail.is_empty() {
+                        ready_line.trim().to_owned()
+                    } else {
+                        tail
+                    };
+                    return Err(format!("Worker giọng đọc lỗi khởi tạo: {extra}"));
+                }
+                if let Some(mut se) = stderr_pipe {
+                    thread::spawn(move || {
+                        let _ = std::io::copy(&mut se, &mut std::io::sink());
+                    });
+                }
                 *guard = Some(TtsDaemon {
                     child,
                     stdin,
@@ -2549,7 +3631,12 @@ impl VoiceEngine {
                 }
             }
             self.touch();
-            Ok(true)
+            let label = if lang == "vi" && voice_name != "Piper (Nhẹ)" && has_vieneu {
+                "VieNeu TTS"
+            } else {
+                "Gói Python cục bộ"
+            };
+            Ok(Some(label))
         };
 
         let try_piper_standalone = || -> Outcome<bool> {
@@ -2586,8 +3673,8 @@ impl VoiceEngine {
 
         match tts_provider {
             "local_python" => {
-                if try_local_python(true)? {
-                    Ok("Gói Python cục bộ")
+                if let Some(label) = try_local_python(true)? {
+                    Ok(label)
                 } else {
                     Err("Chưa cài Gói giọng nói Python cục bộ.".into())
                 }
@@ -2611,8 +3698,8 @@ impl VoiceEngine {
             "sapi" => run_sapi(),
             _ => {
                 match try_local_python(false) {
-                    Ok(true) => return Ok("Gói Python cục bộ"),
-                    Ok(false) => {}
+                    Ok(Some(label)) => return Ok(label),
+                    Ok(None) => {}
                     Err(e) => crate::diagnostics::log_event(
                         root,
                         "WARN",
@@ -2726,16 +3813,40 @@ pub fn piper_standalone_status(root: &Path) -> PiperStandaloneStatus {
 
 pub fn is_whisper_vulkan_ready(root: &Path) -> bool {
     if let Some(pack) = load_pack(root) {
-        if pack
-            .whisper_server
-            .parent()
-            .is_some_and(|d| d.join("ggml-vulkan.dll").is_file())
+        if pack.whisper_server.is_file()
+            && pack
+                .whisper_server
+                .parent()
+                .is_some_and(|d| d.join("ggml-vulkan.dll").is_file())
         {
             return true;
         }
     }
-    root.join("voice/whisper_vulkan/ggml-vulkan.dll").is_file()
-        || root.join("voice/whisper/ggml-vulkan.dll").is_file()
+    (root.join("voice/whisper_vulkan/whisper-server.exe").is_file()
+        && root.join("voice/whisper_vulkan/ggml-vulkan.dll").is_file())
+        || (root.join("voice/whisper/whisper-server.exe").is_file()
+            && root.join("voice/whisper/ggml-vulkan.dll").is_file())
+}
+
+pub fn sanitize_piper_config(json_path: &Path) -> Outcome<bool> {
+    let data = fs::read(json_path).map_err(|e| e.to_string())?;
+    let mut val: Value = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+    let Some(map) = val.get_mut("phoneme_id_map").and_then(Value::as_object_mut) else {
+        return Ok(false);
+    };
+    let bad_keys: Vec<String> = map
+        .keys()
+        .filter(|k| k.chars().count() != 1)
+        .cloned()
+        .collect();
+    if bad_keys.is_empty() {
+        return Ok(false);
+    }
+    for key in bad_keys {
+        map.remove(&key);
+    }
+    crate::write_json(json_path, &val)?;
+    Ok(true)
 }
 
 fn read_piper_sample_rate(onnx_path: &Path) -> u32 {
@@ -2757,18 +3868,24 @@ fn synthesize_piper_standalone(
     playback: &PlaybackManager,
     tx: &std::sync::mpsc::Sender<(u32, Vec<i16>)>,
 ) -> Outcome<()> {
+    let json_sidecar = PathBuf::from(format!("{}.json", model_path.display()));
+    let _ = sanitize_piper_config(&json_sidecar);
     let sample_rate = read_piper_sample_rate(model_path);
     let mut cmd = Command::new(piper_exe);
     if let Some(dir) = piper_exe.parent() {
         cmd.current_dir(dir);
+        let espeak_dir = dir.join("espeak-ng-data");
+        if espeak_dir.is_dir() {
+            cmd.arg("--espeak_data").arg(espeak_dir);
+        }
     }
     cmd.arg("--model")
         .arg(model_path)
-        .arg("--output-raw")
+        .arg("--output_raw")
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Không khởi chạy được piper.exe: {e}"))?;
@@ -2781,6 +3898,13 @@ fn synthesize_piper_standalone(
         .stdout
         .take()
         .ok_or("Không đọc được luồng âm thanh từ piper.exe.")?;
+    let stderr_handle = child.stderr.take().map(|mut se| {
+        thread::spawn(move || {
+            let mut s = String::new();
+            let _ = se.read_to_string(&mut s);
+            s
+        })
+    });
 
     let mut buf = [0u8; 8192];
     let mut carry: Option<u8> = None;
@@ -2817,8 +3941,23 @@ fn synthesize_piper_standalone(
         }
     }
     let status = child.wait().map_err(|e| e.to_string())?;
+    let stderr_text = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
     if !emitted_any && !status.success() {
-        return Err("piper.exe không tạo được dữ liệu âm thanh.".into());
+        let brief: String = stderr_text
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(180)
+            .collect();
+        if brief.is_empty() {
+            return Err("piper.exe không tạo được dữ liệu âm thanh.".into());
+        }
+        return Err(format!("piper.exe lỗi: {brief}"));
     }
     Ok(())
 }
@@ -3088,7 +4227,7 @@ fn extract_whisper_zip(zip_path: &Path, bin_dir: &Path) -> Outcome<PathBuf> {
             continue;
         };
         let lower = name.to_string_lossy().to_lowercase();
-        if entry.is_file() && (lower.ends_with(".exe") || lower.ends_with(".dll")) {
+        if entry.is_file() && (lower == "whisper-server.exe" || lower.ends_with(".dll")) {
             let out_path = bin_dir.join(&name);
             let mut out = fs::File::create(&out_path).map_err(|e| e.to_string())?;
             std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
@@ -3098,6 +4237,32 @@ fn extract_whisper_zip(zip_path: &Path, bin_dir: &Path) -> Outcome<PathBuf> {
         }
     }
     server_path.ok_or_else(|| "Không tìm thấy whisper-server.exe trong gói đã tải.".into())
+}
+
+fn validate_ggml_model(path: &Path, label: &str) -> Outcome<()> {
+    let meta = fs::metadata(path).map_err(|e| format!("Không kiểm tra được tệp {label}: {e}"))?;
+    if meta.len() < 1_000_000 {
+        let _ = fs::remove_file(path);
+        return Err(format!("Tệp {label} tải về bị thiếu dung lượng ({} bytes).", meta.len()));
+    }
+    let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut magic = [0u8; 4];
+    if f.read_exact(&mut magic).is_err()
+        || !matches!(&magic, b"lmgg" | b"ggml" | b"ggmf" | b"ggjt")
+    {
+        let _ = fs::remove_file(path);
+        return Err(format!("Tệp {label} không đúng định dạng model Whisper GGML."));
+    }
+    Ok(())
+}
+
+fn validate_onnx_file(path: &Path, label: &str) -> Outcome<()> {
+    let meta = fs::metadata(path).map_err(|e| format!("Không kiểm tra được tệp {label}: {e}"))?;
+    if meta.len() < 10_000 {
+        let _ = fs::remove_file(path);
+        return Err(format!("Tệp {label} tải về bị hỏng hoặc quá nhỏ."));
+    }
+    Ok(())
 }
 
 fn extract_piper_zip(zip_path: &Path, piper_dir: &Path) -> Outcome<PathBuf> {
@@ -3168,7 +4333,9 @@ pub async fn download_component(
             "hey_jarvis_v0.1.onnx",
         ] {
             let url = format!("{OWW_RELEASE_BASE}/{fname}");
-            stream_download_file(&url, &oww_dir.join(fname), status, fname).await?;
+            let dest = oww_dir.join(fname);
+            stream_download_file(&url, &dest, status, fname).await?;
+            validate_onnx_file(&dest, fname)?;
         }
         return Ok("Đã tải xong bộ openWakeWord ONNX (Hey Jarvis).".into());
     }
@@ -3198,6 +4365,7 @@ pub async fn download_component(
             label,
         )
         .await?;
+        validate_onnx_file(&onnx_dest, label)?;
         stream_download_file(
             &format!("{base_url}/{json_name}"),
             &json_dest,
@@ -3205,6 +4373,7 @@ pub async fn download_component(
             &json_name,
         )
         .await?;
+        sanitize_piper_config(&json_dest)?;
         if let Some(mut pack) = load_pack(root) {
             if component == "piper_en_standalone" {
                 pack.piper_en = Some(onnx_dest);
@@ -3233,25 +4402,26 @@ pub async fn download_component(
         let _ = fs::remove_file(&zip_path);
 
         let existing_pack = load_pack(root);
-        let models_dir = existing_pack
-            .as_ref()
-            .and_then(|p| p.stt_model.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| voice_dir.join("models"));
+        let models_dir = voice_dir.join("models");
         fs::create_dir_all(&models_dir).map_err(|e| e.to_string())?;
 
-        let stt_model = if let Some(ref p) = existing_pack.as_ref().filter(|p| p.stt_model.is_file()) {
+        let stt_model = if let Some(ref p) = existing_pack
+            .as_ref()
+            .filter(|p| p.stt_model.is_file() && fs::metadata(&p.stt_model).is_ok_and(|m| m.len() > 0))
+        {
             p.stt_model.clone()
+        } else if let Some(found) = find_nonempty_stt_in_dir(&models_dir) {
+            found
         } else {
             let small = models_dir.join("ggml-small-q5_1.bin");
-            if !small.is_file() {
-                stream_download_file(
-                    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin",
-                    &small,
-                    status,
-                    "Whisper Small Q5_1",
-                )
-                .await?;
-            }
+            stream_download_file(
+                "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin",
+                &small,
+                status,
+                "Whisper Small Q5_1",
+            )
+            .await?;
+            validate_ggml_model(&small, "Whisper Small Q5_1")?;
             small
         };
 
@@ -3276,19 +4446,11 @@ pub async fn download_component(
         return Ok("Đã cài xong Whisper GPU Vulkan (tự động tăng tốc NVIDIA/AMD/Intel và dự phòng CPU).".into());
     }
 
-    let (model_file, model_label) = match component {
-        "whisper_large_v3_q5" => ("ggml-large-v3-q5_0.bin", "Whisper Large v3 Q5_0"),
-        "whisper_turbo_q8" => ("ggml-large-v3-turbo-q8_0.bin", "Whisper Large v3 Turbo Q8_0"),
-        "whisper_turbo_q5" => ("ggml-large-v3-turbo-q5_0.bin", "Whisper Large v3 Turbo Q5_0"),
-        "whisper_small_q5" => ("ggml-small-q5_1.bin", "Whisper Small Q5_1"),
-        _ => return Err("Gói giọng nói yêu cầu tải không hợp lệ.".into()),
-    };
+    let (model_file, model_label) = stt_model_catalog_spec(component)
+        .ok_or("Gói giọng nói yêu cầu tải không hợp lệ.")?;
 
     let existing_pack = load_pack(root);
-    let models_dir = existing_pack
-        .as_ref()
-        .and_then(|p| p.stt_model.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| voice_dir.join("models"));
+    let models_dir = voice_dir.join("models");
     fs::create_dir_all(&models_dir).map_err(|e| e.to_string())?;
 
     // Ensure whisper-server.exe runtime exists (prefer Vulkan build if already installed)
@@ -3323,6 +4485,7 @@ pub async fn download_component(
     let model_dest = models_dir.join(model_file);
     let model_url = format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{model_file}");
     stream_download_file(&model_url, &model_dest, status, model_label).await?;
+    validate_ggml_model(&model_dest, model_label)?;
 
     let updated_pack = if let Some(mut pack) = existing_pack {
         pack.whisper_server = whisper_server;

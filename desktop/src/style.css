@@ -216,6 +216,19 @@ article p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0 0; lin
 .local-card-desc { margin: 0; font-size: .81rem; color: var(--muted); line-height: 1.4; flex: 1; }
 .local-card-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
 .local-card-actions button { min-height: 28px; padding: 4px 10px; font-size: .8rem; }
+.voice-health-strip { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 10px; }
+.voice-health-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel); font-size: .8rem; color: var(--muted); }
+.voice-health-pill.ok { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); color: var(--accent); }
+.voice-health-pill.warn { border-color: color-mix(in srgb, #f59e0b 50%, var(--line)); color: #f59e0b; }
+.voice-group-title { margin: 12px 0 6px; font-size: .84rem; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
+.voice-pack-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(245px, 1fr)); gap: 9px; margin-bottom: 6px; }
+.voice-pack-card { display: flex; flex-direction: column; gap: 5px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.voice-pack-card.installed { border-color: color-mix(in srgb, var(--line) 65%, var(--accent)); }
+.voice-pack-card.active { border-color: color-mix(in srgb, var(--accent) 75%, var(--line)); box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 25%, transparent); }
+.voice-pack-meta { font-size: .76rem; color: var(--muted); }
+.voice-pack-note { margin: 0; font-size: .77rem; color: #f59e0b; line-height: 1.35; }
+.voice-pack-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+.voice-pack-actions button { min-height: 28px; padding: 4px 10px; font-size: .8rem; }
 .app-update-banner { flex: none; width: min(calc(100% - 2 * var(--gutter)), var(--chat-width)); margin: 10px auto 0; padding: 9px 13px; border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--line)); border-radius: 12px; background: var(--panel); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; font-size: .86rem; line-height: 1.45; }
 .app-update-banner[hidden] { display: none; }
 .app-update-banner.is-error { border-color: color-mix(in srgb, var(--danger) 55%, var(--line)); }
@@ -413,6 +426,37 @@ dialog.app-scan-dialog:not([open]) { display: none; }
 .app-scan-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
 .app-scan-footer-left, .app-scan-footer-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .about-panel { padding: 18px 0 28px; }
+.downloads-panel { padding: 14px 0 28px; display: grid; gap: 14px; }
+.downloads-panel[hidden] { display: none; }
+.downloads-summary-card { padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); display: grid; gap: 10px; }
+.downloads-summary-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.downloads-title { margin: 0; font-size: 1.06rem; font-weight: 650; }
+.downloads-sub { margin: 3px 0 0; }
+.downloads-summary-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+.downloads-stat { padding: 9px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.downloads-stat span { display: block; font-size: .78rem; color: var(--muted); }
+.downloads-stat strong { display: block; margin-top: 3px; font-size: 1.1rem; color: var(--accent); }
+.downloads-root-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 4px; }
+.downloads-root-label { font-size: .82rem; color: var(--muted); }
+.downloads-mini-btn { min-height: 26px; padding: 3px 9px; font-size: .78rem; }
+.downloads-folder-bar { display: flex; flex-wrap: wrap; gap: 8px; }
+.downloads-folder-bar button { min-height: 29px; padding: 4px 10px; font-size: .8rem; }
+.downloads-filter-bar { display: flex; flex-wrap: wrap; gap: 6px; }
+.downloads-filter-btn { min-height: 29px; padding: 4px 11px; font-size: .81rem; }
+.downloads-filter-btn[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 600; }
+.downloads-list { display: grid; gap: 10px; }
+.download-item-card { display: grid; gap: 7px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 11px; background: var(--panel); }
+.download-item-card.active { border-color: color-mix(in srgb, var(--accent) 75%, var(--line)); box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent); }
+.download-item-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.download-item-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.download-item-meta { font-size: .8rem; color: var(--muted); }
+.download-item-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.download-size-tag { font-size: .8rem; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+.download-path-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.download-path-code { flex: 1 1 220px; min-width: 0; font-family: Consolas, "Segoe UI", monospace; font-size: .78rem; color: var(--muted); overflow-wrap: anywhere; user-select: all; }
+.download-item-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.download-item-actions button { min-height: 28px; padding: 4px 10px; font-size: .8rem; }
+.downloads-empty-card { padding: 16px; border: 1px dashed var(--line); border-radius: 11px; background: var(--panel); display: grid; gap: 10px; }
 .about-card { max-width: 720px; margin: 4px auto 0; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); overflow: hidden; }
 .about-row { padding: 16px 20px; border-top: 1px solid color-mix(in srgb, var(--line) 75%, transparent); }
 .about-row:first-child { border-top: 0; }

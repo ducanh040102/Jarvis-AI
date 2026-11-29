@@ -120,6 +120,7 @@
           <button type="button" role="tab" class="tab-btn" data-settings-tab="workspace" aria-selected="false">Workspace</button>
           <button type="button" role="tab" class="tab-btn" data-settings-tab="mcp" aria-selected="false">MCP Servers</button>
           <button type="button" role="tab" class="tab-btn" data-settings-tab="memory" aria-selected="false">Bộ nhớ &amp; Thống kê</button>
+          <button type="button" role="tab" class="tab-btn" data-settings-tab="downloads" aria-selected="false">Tài nguyên đã tải</button>
           <button type="button" role="tab" class="tab-btn" data-settings-tab="about" aria-selected="false">Giới thiệu</button>
         </nav>
         <fieldset id="themes" data-tab="general">
@@ -199,28 +200,17 @@
             <p id="memory-status" class="status" role="status"></p>
           </fieldset>
           <fieldset id="voice-settings" data-tab="voice">
-            <legend>Giọng nói Việt–Anh &amp; Phím tắt</legend>
+            <legend>Giọng nói Việt–Anh &amp; Gói cài đặt</legend>
             <p id="voice-pack-status" class="hint"></p>
             <p id="hotkey-warning" class="status danger" hidden></p>
+            <div id="voice-health-strip" class="voice-health-strip"></div>
             <div class="actions">
               <button type="button" id="import-voice-auto" class="secondary">Tự nhận gói cục bộ</button>
               <button type="button" id="import-voice-folder" class="secondary">Chọn thư mục gói</button>
-              <button type="button" id="remove-voice" class="secondary">Gỡ gói giọng nói</button>
+              <button type="button" id="open-voice-folder" class="secondary">Mở thư mục giọng nói</button>
+              <button type="button" id="remove-voice" class="secondary danger">Gỡ tất cả gói giọng nói</button>
             </div>
-            <label for="voice-download-pack">Tải gói Giọng đọc / STT / Wake Word 1-click (tự tải &amp; chạy ngay trên máy sạch, không cần Python)</label>
-            <div class="actions">
-              <select id="voice-download-pack">
-                <option value="piper_vi_standalone">Giọng đọc tiếng Việt Piper Standalone (~75 MB · Offline, không cần Python)</option>
-                <option value="piper_en_standalone">Giọng đọc tiếng Anh Piper Standalone (~65 MB · Offline, không cần Python)</option>
-                <option value="whisper_vulkan_gpu">Whisper Runtime GPU Vulkan (~28 MB · Tăng tốc NVIDIA / AMD / Intel)</option>
-                <option value="whisper_small_q5">Whisper Small Q5_1 (190 MB · Nhẹ &amp; nhanh cho mọi máy)</option>
-                <option value="whisper_turbo_q5">Whisper Large v3 Turbo Q5_0 (574 MB · Cân bằng)</option>
-                <option value="whisper_turbo_q8">Whisper Large v3 Turbo Q8_0 (874 MB · Nhanh &amp; nét)</option>
-                <option value="whisper_large_v3_q5">Whisper Large v3 Q5_0 (1,08 GB · Chuẩn song ngữ Việt–Anh nhất)</option>
-                <option value="openwakeword">openWakeWord ONNX (3,6 MB · Đánh thức “Hey Jarvis” &lt;80ms)</option>
-              </select>
-              <button type="button" id="download-voice-pack" class="secondary">Tải &amp; Cài gói</button>
-            </div>
+            <div id="voice-components-grid"></div>
             <p id="voice-download-status" class="status" role="status"></p>
             <label for="tts-provider">Nguồn giọng đọc phản hồi (TTS)</label>
             <select id="tts-provider">
@@ -258,7 +248,10 @@
               </div>
               <div>
                 <label for="tts-cloud-key">Cloud TTS API Key (tùy chọn)</label>
-                <input id="tts-cloud-key" type="password" autocomplete="off" placeholder="Để trống = dùng chung API key chính">
+                <div class="actions">
+                  <input id="tts-cloud-key" type="password" autocomplete="off" placeholder="Để trống = dùng chung API key chính">
+                  <button type="button" id="clear-tts-key" class="secondary" hidden>Xóa khóa</button>
+                </div>
               </div>
             </div>
             <span class="field-label" id="ptt-mode-label">Cơ chế nhấn phím nói</span>
@@ -274,7 +267,7 @@
             </div>
             <div class="grid-two">
               <div>
-                <label for="mic-device">Microphone (MME 48 kHz)</label>
+                <label for="mic-device">Microphone (MME 48/16 kHz)</label>
                 <div class="actions">
                   <select id="mic-device"></select>
                   <button type="button" id="test-mic" class="secondary">Thử mic</button>
@@ -299,6 +292,8 @@
                 </div>
               </div>
             </div>
+            <p id="tts-voice-hint" class="hint"></p>
+            <p id="voice-test-status" class="status" role="status"></p>
             <label for="voice-speed">Tốc độ đọc: <span id="voice-speed-val">1,00x</span></label>
             <input id="voice-speed" type="range" min="0.7" max="1.4" step="0.05" value="1">
             <label for="speak-replies">Tự động đọc câu trả lời</label>
@@ -344,7 +339,10 @@
               </div>
               <div>
                 <label for="stt-cloud-key">Cloud STT API Key (tùy chọn)</label>
-                <input id="stt-cloud-key" type="password" autocomplete="off" placeholder="Để trống = dùng chung API key chính">
+                <div class="actions">
+                  <input id="stt-cloud-key" type="password" autocomplete="off" placeholder="Để trống = dùng chung API key chính">
+                  <button type="button" id="clear-stt-key" class="secondary" hidden>Xóa khóa</button>
+                </div>
               </div>
             </div>
             <label class="check"><input id="voice-headphone" type="checkbox">Đang đeo tai nghe (cho phép nói đè ngắt lời trực tiếp)</label>
@@ -524,8 +522,10 @@
             <div class="actions">
               <button type="button" id="grant-folder" class="secondary">Cấp quyền thư mục</button>
               <button type="button" id="import-skill" class="secondary">Nhập skill</button>
+              <button type="button" id="install-default-skills" class="secondary">Nạp bộ skill mặc định</button>
             </div>
             <ul id="folders" class="resource-list" aria-label="Thư mục được cấp quyền"></ul>
+            <p id="skills-budget-hint" class="hint"></p>
             <ul id="skills" class="resource-list" aria-label="Skills của workspace"></ul>
             <p id="workspace-status" class="status" role="status"></p>
           </fieldset>
@@ -731,7 +731,7 @@
             </div>
             <p id="local-status" class="hint"></p>
             <div id="local-models-grid" class="local-models-grid"></div>
-            <div class="actions"><button type="button" id="test-local" class="secondary">Thử model đang chọn</button><button type="button" id="remove" class="secondary danger">Gỡ toàn bộ gói cục bộ</button></div>
+            <div class="actions"><button type="button" id="test-local" class="secondary">Thử model đang chọn</button><button type="button" id="open-local-folder" class="secondary">Mở thư mục model</button><button type="button" id="remove" class="secondary danger">Gỡ toàn bộ gói cục bộ</button></div>
           </fieldset>
           <fieldset data-tab="general">
             <legend>Cập nhật ứng dụng (In-App)</legend>
@@ -759,6 +759,44 @@
             <p class="status" id="settings-status" role="status"></p>
           </div>
         </form>
+        <section id="downloads-panel" class="downloads-panel" data-tab="downloads" hidden>
+          <div class="downloads-summary-card">
+            <div class="downloads-summary-head">
+              <div>
+                <h2 class="downloads-title">Quản lý tài nguyên đã tải xuống</h2>
+                <p class="hint downloads-sub">Xem vị trí lưu trữ chính xác trên ổ đĩa, mở nhanh trong Windows Explorer hoặc gỡ bớt gói không còn dùng.</p>
+              </div>
+              <button type="button" id="downloads-refresh" class="secondary">Làm mới</button>
+            </div>
+            <div class="downloads-summary-stats">
+              <div class="downloads-stat">
+                <span>Tổng dung lượng quản lý</span>
+                <strong id="downloads-total-size">0 MB</strong>
+              </div>
+              <div class="downloads-stat">
+                <span>Số mục phát hiện</span>
+                <strong id="downloads-item-count">0</strong>
+              </div>
+            </div>
+            <div class="downloads-root-row">
+              <span class="downloads-root-label">Thư mục dữ liệu gốc:</span>
+              <code id="downloads-root-path" class="download-path-code">—</code>
+              <button type="button" id="downloads-copy-root" class="secondary downloads-mini-btn">Sao chép</button>
+              <button type="button" id="downloads-open-root" class="secondary downloads-mini-btn">Xem trong Explorer</button>
+            </div>
+            <div id="downloads-folder-buttons" class="downloads-folder-bar"></div>
+          </div>
+          <div id="downloads-filters" class="downloads-filter-bar" role="group" aria-label="Lọc theo loại tài nguyên">
+            <button type="button" class="secondary downloads-filter-btn" data-dl-filter="all" aria-pressed="true">Tất cả</button>
+            <button type="button" class="secondary downloads-filter-btn" data-dl-filter="llm" aria-pressed="false">Model AI cục bộ</button>
+            <button type="button" class="secondary downloads-filter-btn" data-dl-filter="stt" aria-pressed="false">Nhận diện giọng</button>
+            <button type="button" class="secondary downloads-filter-btn" data-dl-filter="tts" aria-pressed="false">Giọng đọc</button>
+            <button type="button" class="secondary downloads-filter-btn" data-dl-filter="wake" aria-pressed="false">Đánh thức</button>
+            <button type="button" class="secondary downloads-filter-btn" data-dl-filter="update" aria-pressed="false">Cập nhật</button>
+          </div>
+          <p id="downloads-status" class="status" role="status"></p>
+          <div id="downloads-list" class="downloads-list"></div>
+        </section>
         <section id="about-panel" class="about-panel" data-tab="about" hidden>
           <div class="about-card">
             <div class="about-row about-head">
@@ -896,7 +934,10 @@
           <select id="ob-mic"></select>
           <button type="button" id="ob-test-mic" class="secondary">Thử Mic (2,5s)</button>
         </div>
-        <span class="field-label">Nhận dạng giọng nói (STT)</span>
+        <div class="mcp-card-head">
+          <span class="field-label">Nhận dạng giọng nói (STT)</span>
+          <span id="ob-stt-badge" class="mem-badge">Kiểm tra…</span>
+        </div>
         <div id="ob-stt-mode" class="segments" role="group" aria-label="Nguồn STT">
           <label><input type="radio" name="ob-stt-mode" value="local" checked>Whisper Offline</label>
           <label><input type="radio" name="ob-stt-mode" value="cloud">Cloud STT (dùng API key)</label>

@@ -9,6 +9,7 @@ mod local;
 mod mcp;
 mod overlay;
 mod pricing;
+mod resources;
 mod sessions;
 mod updater;
 mod voice;
@@ -159,6 +160,8 @@ struct Snapshot {
     whisper_vulkan_ready: bool,
     oww_ready: bool,
     stt_models: Vec<String>,
+    voice_summary: voice::VoicePackSummary,
+    voice_components: Vec<voice::VoiceComponentView>,
     autostart: bool,
     hotkey_warning: Option<String>,
     devices: voice::AudioDevices,
@@ -324,8 +327,10 @@ fn snapshot(app: &AppHandle, state: &AppState) -> Snapshot {
         voice_ready: voice::load_pack(&state.root).is_some(),
         piper_status: voice::piper_standalone_status(&state.root),
         whisper_vulkan_ready: voice::is_whisper_vulkan_ready(&state.root),
-        oww_ready: voice::resolve_oww_dir(&state.root).is_some(),
+        oww_ready: voice::is_oww_runnable(&state.root),
         stt_models: voice::list_local_stt_models(&state.root),
+        voice_summary: voice::voice_pack_summary(&state.root, &profile.settings.voice),
+        voice_components: voice::voice_components(&state.root, &profile.settings.voice),
         autostart: app.autolaunch().is_enabled().unwrap_or(false),
         hotkey_warning: state.hotkey_warning.lock().unwrap().clone(),
         devices: voice::list_devices(),
@@ -864,6 +869,157 @@ async fn remove_local(state: State<'_, AppState>, model_id: Option<String>) -> O
     local::remove_model(&state.root.join("qwen"), model_id.as_deref())
 }
 
+fn is_safe_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.contains(':')
+        && !name.chars().any(char::is_control)
+}
+
+#[tauri::command]
+fn get_downloaded_resources(state: State<AppState>) -> resources::DownloadedResourcesOverview {
+    let settings = state.profile.lock().unwrap().settings.clone();
+    resources::collect_downloaded_resources(&state.root, &settings)
+}
+
+#[tauri::command]
+fn open_in_explorer(state: State<AppState>, path: String) -> Outcome<()> {
+    let settings = state.profile.lock().unwrap().settings.clone();
+    resources::open_in_explorer(&state.root, &settings, &path)
+}
+
+#[tauri::command]
+async fn delete_downloaded_resource(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    kind: String,
+    target: String,
+) -> Outcome<(Snapshot, resources::DownloadedResourcesOverview, String)> {
+    let _guard = state
+        .settings_gate
+        .try_lock()
+        .map_err(|_| "Đợi tác vụ hiện tại kết thúc.")?;
+    let trimmed_target = target.trim().to_owned();
+    let msg = match kind.as_str() {
+        "llm_model" => {
+            let _local_guard = state
+                .local
+                .gate
+                .try_lock()
+                .map_err(|_| "Model cục bộ đang được dùng.")?;
+            state.local.stop();
+            let label = local::find_spec(&trimmed_target)
+                .map(|s| s.name.to_owned())
+                .unwrap_or_else(|| trimmed_target.clone());
+            local::remove_model(&state.root.join("qwen"), Some(&trimmed_target))?;
+            format!("Đã xóa model cục bộ {label}.")
+        }
+        "llm_file" => {
+            if !is_safe_filename(&trimmed_target)
+                || !trimmed_target.to_ascii_lowercase().ends_with(".gguf")
+            {
+                return Err("Tên tệp GGUF không hợp lệ.".into());
+            }
+            let _local_guard = state
+                .local
+                .gate
+                .try_lock()
+                .map_err(|_| "Model cục bộ đang được dùng.")?;
+            state.local.stop();
+            let file = state.root.join("qwen").join(&trimmed_target);
+            if file.is_file() {
+                fs::remove_file(&file).map_err(|e| e.to_string())?;
+            }
+            format!("Đã xóa tệp {trimmed_target}.")
+        }
+        "llm_runtime" => {
+            let _local_guard = state
+                .local
+                .gate
+                .try_lock()
+                .map_err(|_| "Model cục bộ đang được dùng.")?;
+            state.local.stop();
+            let rt_dir = state.root.join("qwen/runtime");
+            if rt_dir.is_dir() {
+                fs::remove_dir_all(&rt_dir).map_err(|e| e.to_string())?;
+            }
+            "Đã gỡ runtime llama.cpp.".into()
+        }
+        "voice_component" | "voice_cpu_runtime" | "piper_runtime" => {
+            let _voice_guard = state
+                .voice
+                .gate
+                .try_lock()
+                .map_err(|_| "Gói giọng nói đang bận xử lý.")?;
+            state.voice.stop_daemons();
+            let comp = if kind == "voice_cpu_runtime" {
+                "whisper_cpu_runtime"
+            } else if kind == "piper_runtime" {
+                "piper_runtime"
+            } else {
+                trimmed_target.as_str()
+            };
+            let msg = voice::remove_component(&state.root, comp)?;
+            if kind == "voice_component" {
+                let removed_fname = voice::stt_model_filename_for_component(&trimmed_target)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| trimmed_target.clone());
+                let mut profile = state.profile.lock().unwrap();
+                let selected = profile.settings.voice.stt_local_model.trim();
+                if !selected.is_empty() && selected.eq_ignore_ascii_case(&removed_fname) {
+                    profile.settings.voice.stt_local_model.clear();
+                    write_json(&state.root.join("profile.json"), &*profile)?;
+                }
+            }
+            state.voice.wake_restart_flag.store(true, Ordering::SeqCst);
+            msg
+        }
+        "voice_stt_file" => {
+            if !is_safe_filename(&trimmed_target)
+                || !trimmed_target.to_ascii_lowercase().ends_with(".bin")
+            {
+                return Err("Tên tệp model STT không hợp lệ.".into());
+            }
+            let _voice_guard = state
+                .voice
+                .gate
+                .try_lock()
+                .map_err(|_| "Gói giọng nói đang bận xử lý.")?;
+            state.voice.stop_daemons();
+            let msg = voice::remove_component(&state.root, &trimmed_target)?;
+            {
+                let mut profile = state.profile.lock().unwrap();
+                let selected = profile.settings.voice.stt_local_model.trim();
+                if !selected.is_empty() && selected.eq_ignore_ascii_case(&trimmed_target) {
+                    profile.settings.voice.stt_local_model.clear();
+                    write_json(&state.root.join("profile.json"), &*profile)?;
+                }
+            }
+            state.voice.wake_restart_flag.store(true, Ordering::SeqCst);
+            msg
+        }
+        "update_file" => {
+            if !is_safe_filename(&trimmed_target)
+                || !trimmed_target.to_ascii_lowercase().ends_with(".exe")
+            {
+                return Err("Tên tệp cập nhật không hợp lệ.".into());
+            }
+            let file = state.root.join("updates").join(&trimmed_target);
+            if file.is_file() {
+                fs::remove_file(&file).map_err(|e| e.to_string())?;
+            }
+            format!("Đã xóa bộ cài cập nhật {trimmed_target}.")
+        }
+        _ => return Err("Loại tài nguyên không hợp lệ.".into()),
+    };
+
+    let snap = snapshot(&app, &state);
+    let overview = resources::collect_downloaded_resources(&state.root, &snap.settings);
+    Ok((snap, overview, msg))
+}
+
 #[tauri::command]
 async fn check_app_update(
     state: State<'_, AppState>,
@@ -964,7 +1120,11 @@ async fn import_voice_pack(
                 candidates.push(parent.join(".local"));
             }
         }
-        candidates.push(PathBuf::from(r"D:\Projects\Jarvis-AI\.local"));
+        if let Ok(exe) = std::env::current_exe() {
+            for ancestor in exe.ancestors().take(6) {
+                candidates.push(ancestor.join(".local"));
+            }
+        }
         candidates
             .into_iter()
             .find(|p| p.is_dir())
@@ -979,6 +1139,7 @@ async fn import_voice_pack(
     tauri::async_runtime::spawn_blocking(move || voice::import_pack(&root, &chosen))
         .await
         .map_err(|e| e.to_string())??;
+    state.voice.wake_restart_flag.store(true, Ordering::SeqCst);
     Ok(snapshot(&app, &state))
 }
 
@@ -993,8 +1154,79 @@ async fn download_voice_component(
         .settings_gate
         .try_lock()
         .map_err(|_| "Đợi tác vụ hiện tại kết thúc.")?;
-    let msg = voice::download_component(&state.root, &component, &progress).await?;
+    let _voice_guard = state
+        .voice
+        .gate
+        .try_lock()
+        .map_err(|_| "Gói giọng nói đang bận xử lý.")?;
     state.voice.stop_daemons();
+    let msg = voice::download_component(&state.root, &component, &progress).await?;
+    if let Some(model_fname) = voice::stt_model_filename_for_component(&component) {
+        let mut profile = state.profile.lock().unwrap();
+        profile.settings.voice.stt_local_model = model_fname.to_owned();
+        write_json(&state.root.join("profile.json"), &*profile)?;
+    }
+    state.voice.stop_daemons();
+    state.voice.wake_restart_flag.store(true, Ordering::SeqCst);
+    Ok((snapshot(&app, &state), msg))
+}
+
+#[tauri::command]
+async fn select_stt_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    model_file: String,
+) -> Outcome<Snapshot> {
+    let _guard = state
+        .settings_gate
+        .try_lock()
+        .map_err(|_| "Đợi tác vụ hiện tại kết thúc.")?;
+    let trimmed = model_file.trim().to_owned();
+    if !trimmed.is_empty() {
+        let available = voice::list_local_stt_models(&state.root);
+        if !available.iter().any(|m| m.eq_ignore_ascii_case(&trimmed)) {
+            return Err(format!("Không tìm thấy model Whisper '{trimmed}' trên máy."));
+        }
+    }
+    state.voice.stop_daemons();
+    {
+        let mut profile = state.profile.lock().unwrap();
+        profile.settings.voice.stt_local_model = trimmed;
+        write_json(&state.root.join("profile.json"), &*profile)?;
+    }
+    state.voice.wake_restart_flag.store(true, Ordering::SeqCst);
+    Ok(snapshot(&app, &state))
+}
+
+#[tauri::command]
+async fn remove_voice_component(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    component: String,
+) -> Outcome<(Snapshot, String)> {
+    let _guard = state
+        .settings_gate
+        .try_lock()
+        .map_err(|_| "Đợi tác vụ hiện tại kết thúc.")?;
+    let _voice_guard = state
+        .voice
+        .gate
+        .try_lock()
+        .map_err(|_| "Gói giọng nói đang bận xử lý.")?;
+    state.voice.stop_daemons();
+    let trimmed = component.trim();
+    let msg = voice::remove_component(&state.root, trimmed)?;
+    let removed_fname = voice::stt_model_filename_for_component(trimmed)
+        .map(str::to_owned)
+        .unwrap_or_else(|| trimmed.to_owned());
+    {
+        let mut profile = state.profile.lock().unwrap();
+        let selected = profile.settings.voice.stt_local_model.trim();
+        if !selected.is_empty() && selected.eq_ignore_ascii_case(&removed_fname) {
+            profile.settings.voice.stt_local_model.clear();
+            write_json(&state.root.join("profile.json"), &*profile)?;
+        }
+    }
     state.voice.wake_restart_flag.store(true, Ordering::SeqCst);
     Ok((snapshot(&app, &state), msg))
 }
@@ -1011,24 +1243,64 @@ async fn remove_voice_pack(app: AppHandle, state: State<'_, AppState>) -> Outcom
     if folder.exists() {
         fs::remove_dir_all(folder).map_err(|e| e.to_string())?;
     }
+    {
+        let mut profile = state.profile.lock().unwrap();
+        if !profile.settings.voice.stt_local_model.is_empty() {
+            profile.settings.voice.stt_local_model.clear();
+            let _ = write_json(&state.root.join("profile.json"), &*profile);
+        }
+    }
     Ok(snapshot(&app, &state))
 }
 
 #[tauri::command]
-async fn test_mic(app: AppHandle, state: State<'_, AppState>) -> Outcome<String> {
+async fn test_mic(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mic: Option<String>,
+    language: Option<String>,
+    stt_provider: Option<String>,
+    stt_backend: Option<String>,
+    stt_local_model: Option<String>,
+) -> Outcome<String> {
     if state.voice.recording_active.load(Ordering::SeqCst) {
         return Err("Microphone đang được sử dụng.".into());
     }
-    let voice_cfg = state.profile.lock().unwrap().settings.voice.clone();
+    let mut voice_cfg = state.profile.lock().unwrap().settings.voice.clone();
+    if let Some(m) = mic {
+        voice_cfg.mic = m.trim().to_owned();
+    }
+    if let Some(l) = language {
+        let l = l.trim();
+        if matches!(l, "auto" | "vi" | "en") {
+            voice_cfg.language = l.to_owned();
+        }
+    }
+    if let Some(p) = stt_provider {
+        let p = p.trim();
+        if matches!(p, "local" | "cloud") {
+            voice_cfg.stt_provider = p.to_owned();
+        }
+    }
+    if let Some(b) = stt_backend {
+        let b = b.trim();
+        if matches!(b, "auto" | "vulkan" | "cpu") {
+            voice_cfg.stt_backend = b.to_owned();
+        }
+    }
+    if let Some(model) = stt_local_model {
+        voice_cfg.stt_local_model = model.trim().to_owned();
+    }
+
     set_tray_recording(&app, true);
     state.voice.stop_recording_flag.store(false, Ordering::SeqCst);
     state.voice.cancel_recording_flag.store(false, Ordering::SeqCst);
     state.voice.recording_active.store(true, Ordering::SeqCst);
     let voice_engine = state.voice.clone();
-    let mic = voice_cfg.mic.clone();
+    let mic_name = voice_cfg.mic.clone();
     let recorded = tauri::async_runtime::spawn_blocking(move || {
         voice::record_utterance(
-            &mic,
+            &mic_name,
             &voice_engine.stop_recording_flag,
             &voice_engine.cancel_recording_flag,
             false,
@@ -1039,8 +1311,14 @@ async fn test_mic(app: AppHandle, state: State<'_, AppState>) -> Outcome<String>
     .map_err(|e| e.to_string());
     state.voice.recording_active.store(false, Ordering::SeqCst);
     set_tray_recording(&app, false);
-    let Some(wav) = recorded?? else {
-        return Err("Tín hiệu mic quá nhỏ hoặc im lặng trong 2,5 giây thử.".into());
+    let wav = match recorded?? {
+        voice::CaptureOutcome::Captured(wav) => wav,
+        voice::CaptureOutcome::TooQuiet => {
+            return Err("Tín hiệu mic quá nhỏ hoặc im lặng trong 2,5 giây thử.".into());
+        }
+        voice::CaptureOutcome::Cancelled => {
+            return Err("Đã hủy thử microphone.".into());
+        }
     };
     let ws_low_vram = active_workspace_and_session(&state)
         .map(|(_, _, c)| c.low_vram)
@@ -1051,8 +1329,9 @@ async fn test_mic(app: AppHandle, state: State<'_, AppState>) -> Outcome<String>
         voice_cfg.stt_backend.as_str()
     };
     if voice_cfg.stt_provider == "cloud" || voice::load_pack(&state.root).is_some() {
-        let (text, source) = transcribe_speech(
+        let (text, source) = transcribe_speech_with_cfg(
             &state,
+            &voice_cfg,
             wav,
             &voice_cfg.language,
             backend,
@@ -1062,19 +1341,72 @@ async fn test_mic(app: AppHandle, state: State<'_, AppState>) -> Outcome<String>
         if !text.is_empty() {
             return Ok(format!("Mic hoạt động tốt ({source}) · Nhận dạng: “{text}”"));
         }
+        return Ok(format!("Mic thu tín hiệu rõ ràng ({source}, không có lời thoại rõ)."));
     }
-    Ok("Mic thu tín hiệu rõ ràng.".into())
+    Ok("Mic thu tín hiệu rõ ràng (chưa cài STT để chép lời).".into())
+}
+
+fn format_test_tts_result(engine_used: &str, english: bool, chosen_voice: &str) -> String {
+    if !english && chosen_voice != "Piper (Nhẹ)" {
+        if engine_used == "Piper Standalone" {
+            return format!(
+                "Chưa kích hoạt gói VieNeu cho giọng “{chosen_voice}” — đã phát dự phòng bằng Piper Standalone (giọng nữ vi_VN-vais1000-medium)."
+            );
+        }
+        if engine_used == "Windows SAPI" {
+            return format!(
+                "Chưa kích hoạt gói VieNeu/Piper cho giọng “{chosen_voice}” — đã phát dự phòng bằng Windows SAPI."
+            );
+        }
+    }
+    format!("Đã phát thử qua {engine_used} ({chosen_voice}).")
 }
 
 #[tauri::command]
-async fn test_tts(app: AppHandle, state: State<'_, AppState>, english: bool) -> Outcome<String> {
-    let (voice_cfg, cloud_tts) = {
+async fn test_tts(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    english: bool,
+    speaker: Option<String>,
+    speed: Option<f32>,
+    tts_provider: Option<String>,
+    voice_vi: Option<String>,
+    voice_en: Option<String>,
+) -> Outcome<String> {
+    let (mut voice_cfg, cloud_tts) = {
         let profile = state.profile.lock().unwrap();
         (
             profile.settings.voice.clone(),
             build_cloud_tts_config(&profile),
         )
     };
+    if let Some(sp) = speaker {
+        voice_cfg.speaker = sp.trim().to_owned();
+    }
+    if let Some(spd) = speed {
+        if spd.is_finite() && (0.6..=1.6).contains(&spd) {
+            voice_cfg.speed = spd;
+        }
+    }
+    if let Some(prov) = tts_provider {
+        let prov = prov.trim();
+        if matches!(prov, "auto" | "local_python" | "piper_standalone" | "cloud" | "sapi") {
+            voice_cfg.tts_provider = prov.to_owned();
+        }
+    }
+    if let Some(vvi) = voice_vi {
+        let vvi = vvi.trim();
+        if voice::VI_VOICES.contains(&vvi) {
+            voice_cfg.voice_vi = vvi.to_owned();
+        }
+    }
+    if let Some(ven) = voice_en {
+        let ven = ven.trim();
+        if voice::EN_VOICES.contains(&ven) {
+            voice_cfg.voice_en = ven.to_owned();
+        }
+    }
+
     let (sample, lang, chosen_voice) = if english {
         (
             "Hello, I am Jarvis. Voice systems are online and ready.",
@@ -1091,14 +1423,14 @@ async fn test_tts(app: AppHandle, state: State<'_, AppState>, english: bool) -> 
     let gen = state.voice.playback.next_generation();
     let (pcm_tx, pcm_rx) = std::sync::mpsc::channel();
     let playback = state.voice.playback.clone();
-    let speaker = voice_cfg.speaker.clone();
-    let speed = voice_cfg.speed;
+    let spk = voice_cfg.speaker.clone();
+    let spd = voice_cfg.speed;
     let duck = voice_cfg.ducking;
     let app_clone = app.clone();
     overlay::set_overlay(&app, "speaking", "Đang thử giọng đọc…");
     let play_handle = std::thread::spawn(move || {
         let _duck = voice::DuckGuard::engage(duck);
-        let res = playback.play_stream_rx(&speaker, speed, gen, pcm_rx);
+        let res = playback.play_stream_rx(&spk, spd, gen, pcm_rx);
         overlay::set_overlay(&app_clone, "hidden", "");
         res
     });
@@ -1107,7 +1439,7 @@ async fn test_tts(app: AppHandle, state: State<'_, AppState>, english: bool) -> 
     let client = state.client.clone();
     let engine = state.voice.clone();
     let chosen_clone = chosen_voice.clone();
-    let tts_provider = voice_cfg.tts_provider.clone();
+    let tts_provider_eff = voice_cfg.tts_provider.clone();
     let synth_res = tauri::async_runtime::spawn_blocking(move || {
         engine.synthesize_into_channel(
             &client,
@@ -1115,7 +1447,7 @@ async fn test_tts(app: AppHandle, state: State<'_, AppState>, english: bool) -> 
             sample,
             lang,
             &chosen_clone,
-            &tts_provider,
+            &tts_provider_eff,
             cloud_tts.as_ref(),
             gen,
             &pcm_tx,
@@ -1131,7 +1463,7 @@ async fn test_tts(app: AppHandle, state: State<'_, AppState>, english: bool) -> 
         }
     };
     play_handle.join().map_err(|_| "Luồng phát âm thanh gặp lỗi.".to_owned())??;
-    Ok(format!("Đã phát thử qua {engine_used} ({chosen_voice})."))
+    Ok(format_test_tts_result(engine_used, english, &chosen_voice))
 }
 
 #[tauri::command]
@@ -3411,7 +3743,15 @@ fn create_workspace(app: AppHandle, state: State<AppState>, name: String) -> Out
         let model = workspaces
             .config(workspaces.active(), &profile.settings)?
             .model;
+        let preset = workspaces::preset_key_for_workspace_name(&name);
         workspaces.create(name, model)?;
+        let new_id = workspaces.active();
+        workspaces.update_config(new_id, &profile.settings, |c| {
+            c.tools = TOOLS.into_iter().map(str::to_owned).collect();
+            c.skills = workspaces::default_skills_for_preset(preset);
+            c.tools_migrated = 5;
+            Ok(())
+        })?;
     }
     refresh_tray(&app);
     Ok(())
@@ -3456,7 +3796,7 @@ async fn save_workspace(
             if let Some(mcp_list) = mcp_servers {
                 config.mcp_servers = mcp_list;
             }
-            config.tools_migrated = 3;
+            config.tools_migrated = config.tools_migrated.max(5);
             config.validate()
         })
 }
@@ -3612,13 +3952,13 @@ fn create_preset_workspaces(app: AppHandle, state: State<AppState>) -> Outcome<S
             apps: detected.clone(),
             rules: "Ưu tiên đối thoại thông minh, gãy gọn cho công việc. Khi có code hoặc giải pháp kỹ thuật, trình bày rõ ràng và chủ động gợi ý điểm tối ưu.".into(),
             folders: Vec::new(),
-            skills: Vec::new(),
+            skills: workspaces::default_skills_for_preset("work"),
             speak_replies: "voice_only".into(),
             low_vram: false,
             allow_clipboard: true,
             allow_vision: true,
             mcp_servers: Vec::new(),
-            tools_migrated: 3,
+            tools_migrated: 5,
         };
         if ws.create_with_config("Làm việc", work_cfg)? {
             created.push("Làm việc");
@@ -3631,13 +3971,13 @@ fn create_preset_workspaces(app: AppHandle, state: State<AppState>) -> Outcome<S
             apps: detected,
             rules: "Đồng hành thoải mái, vui vẻ, bắt nhịp nhanh như chiến hữu lúc giải trí, nghe nhạc và chơi game.".into(),
             folders: Vec::new(),
-            skills: Vec::new(),
+            skills: workspaces::default_skills_for_preset("play"),
             speak_replies: "voice_only".into(),
             low_vram: true,
             allow_clipboard: false,
             allow_vision: true,
             mcp_servers: Vec::new(),
-            tools_migrated: 3,
+            tools_migrated: 5,
         };
         if ws.create_with_config("Giải trí", play_cfg)? {
             created.push("Giải trí");
@@ -3657,6 +3997,7 @@ enum ResourceEdit {
     GrantFolder,
     RevokeFolder { path: PathBuf },
     ImportSkill,
+    InstallDefaultSkills,
     SetSkill { name: String, enabled: bool },
     RemoveSkill { name: String },
 }
@@ -3706,10 +4047,14 @@ async fn edit_workspace_resource(
         None
     };
     let profile = state.profile.lock().unwrap();
-    state
-        .workspaces
-        .lock()
-        .unwrap()
+    let mut workspaces = state.workspaces.lock().unwrap();
+    let preset_key = workspaces
+        .entries()
+        .iter()
+        .find(|w| w.id == workspace_id)
+        .map(|w| workspaces::preset_key_for_workspace_name(&w.name))
+        .unwrap_or("default");
+    workspaces
         .update_config(workspace_id, &profile.settings, |config| {
             match edit {
                 ResourceEdit::GrantFolder => {
@@ -3732,6 +4077,9 @@ async fn edit_workspace_resource(
                         return Err("Skill trùng tên hoặc workspace đã có 16 skill.".into());
                     }
                     config.skills.push(skill);
+                }
+                ResourceEdit::InstallDefaultSkills => {
+                    workspaces::merge_default_skills(&mut config.skills, preset_key);
                 }
                 ResourceEdit::SetSkill { name, enabled } => {
                     let skill = config
@@ -3927,7 +4275,19 @@ fn active_workspace_and_session(state: &AppState) -> Outcome<(u32, u32, Config)>
 
 fn handle_ptt_pressed(app: AppHandle, voice_engine: Arc<voice::VoiceEngine>) {
     let state = app.state::<AppState>();
-    let vcfg = state.profile.lock().unwrap().settings.voice.clone();
+    let (vcfg, cloud_stt_ready) = {
+        let profile = state.profile.lock().unwrap();
+        let vcfg = profile.settings.voice.clone();
+        let has_url = !vcfg.stt_cloud_url.trim().is_empty()
+            || !profile.settings.base_url.trim().is_empty();
+        let has_key = !profile.stt_key.is_empty()
+            || (vcfg.stt_cloud_url.trim().is_empty() && !profile.key.is_empty());
+        let cloud_ok = !profile.settings.local_only
+            && vcfg.stt_provider == "cloud"
+            && has_url
+            && has_key;
+        (vcfg, cloud_ok)
+    };
     if voice_engine.playback.is_actively_speaking() {
         voice_engine.playback.stop();
     }
@@ -3937,8 +4297,12 @@ fn handle_ptt_pressed(app: AppHandle, voice_engine: Arc<voice::VoiceEngine>) {
         }
         return;
     }
-    if vcfg.stt_provider != "cloud" && voice::load_pack(&state.root).is_none() {
-        let msg = "Chưa cài Gói giọng nói trong Cài đặt. Vẫn có thể chat bằng bàn phím.";
+    if !cloud_stt_ready && voice::load_pack(&state.root).is_none() {
+        let msg = if vcfg.stt_provider == "cloud" {
+            "Chưa cấu hình URL/API key Cloud STT hoặc Gói giọng nói dự phòng trong Cài đặt."
+        } else {
+            "Chưa cài Gói giọng nói trong Cài đặt. Vẫn có thể chat bằng bàn phím."
+        };
         overlay::set_overlay(&app, "error", msg);
         let _ = app.emit("voice-state", json!({"phase": "error", "detail": msg}));
         let app_hide = app.clone();
@@ -3986,13 +4350,22 @@ fn handle_ptt_pressed(app: AppHandle, voice_engine: Arc<voice::VoiceEngine>) {
         set_tray_recording(&app, false);
 
         let wav = match rec_result {
-            Ok(Ok(Some(wav))) => {
+            Ok(Ok(voice::CaptureOutcome::Captured(wav))) => {
                 voice_engine
                     .playback
                     .play_earcon(&vcfg.speaker, voice::Earcon::Stop);
                 wav
             }
-            Ok(Ok(None)) => {
+            Ok(Ok(voice::CaptureOutcome::TooQuiet)) => {
+                let msg = "Không nghe thấy giọng nói (kiểm tra mic hoặc âm lượng đầu vào).";
+                overlay::set_overlay(&app, "error", msg);
+                let _ = app.emit("voice-state", json!({"phase": "error", "detail": msg}));
+                tokio::time::sleep(Duration::from_millis(2200)).await;
+                overlay::set_overlay(&app, "hidden", "");
+                let _ = app.emit("voice-state", json!({"phase": "idle", "detail": ""}));
+                return;
+            }
+            Ok(Ok(voice::CaptureOutcome::Cancelled)) => {
                 overlay::set_overlay(&app, "hidden", "");
                 let _ = app.emit("voice-state", json!({"phase": "idle", "detail": ""}));
                 return;
@@ -4030,16 +4403,16 @@ fn handle_ptt_released(app: AppHandle, voice_engine: Arc<voice::VoiceEngine>) {
     }
 }
 
-async fn transcribe_speech(
+async fn transcribe_speech_with_cfg(
     state: &AppState,
+    vcfg: &voice::VoiceSettings,
     wav: Vec<u8>,
     language: &str,
     backend: &str,
     prompt: &str,
 ) -> Outcome<(String, &'static str)> {
-    let (vcfg, main_url, local_only, cloud_key) = {
+    let (main_url, local_only, cloud_key) = {
         let profile = state.profile.lock().unwrap();
-        let vcfg = profile.settings.voice.clone();
         let main_url = profile.settings.base_url.clone();
         let local_only = profile.settings.local_only;
         let key_bytes = if !profile.stt_key.is_empty() {
@@ -4053,7 +4426,7 @@ async fn transcribe_speech(
             .and_then(|enc| dpapi(&enc, false).ok())
             .and_then(|raw| String::from_utf8(raw).ok())
             .unwrap_or_default();
-        (vcfg, main_url, local_only, key_str)
+        (main_url, local_only, key_str)
     };
 
     let _guard = state.voice.gate.lock().await;
@@ -4116,6 +4489,17 @@ async fn transcribe_speech(
         )
         .await?;
     Ok((text, "Local Whisper"))
+}
+
+async fn transcribe_speech(
+    state: &AppState,
+    wav: Vec<u8>,
+    language: &str,
+    backend: &str,
+    prompt: &str,
+) -> Outcome<(String, &'static str)> {
+    let vcfg = state.profile.lock().unwrap().settings.voice.clone();
+    transcribe_speech_with_cfg(state, &vcfg, wav, language, backend, prompt).await
 }
 
 async fn process_captured_voice(app: &AppHandle, wav: Vec<u8>) {
@@ -4229,9 +4613,16 @@ fn spawn_background_voice_loops(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let local_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut warmed_up = false;
+        let mut oww_failed = false;
+        let mut oww_missing_logged = false;
         loop {
             tokio::time::sleep(Duration::from_millis(60)).await;
             let state = app.state::<AppState>();
+            if state.voice.wake_restart_flag.load(Ordering::SeqCst) {
+                warmed_up = false;
+                oww_failed = false;
+                oww_missing_logged = false;
+            }
             let vcfg = state.profile.lock().unwrap().settings.voice.clone();
             if !vcfg.wake_word
                 || state.voice.recording_active.load(Ordering::SeqCst)
@@ -4240,10 +4631,24 @@ fn spawn_background_voice_loops(app: AppHandle) {
                 tokio::time::sleep(Duration::from_millis(350)).await;
                 continue;
             }
+            let oww_runnable = voice::is_oww_runnable(&state.root);
             let use_oww = match vcfg.wake_engine.as_str() {
-                "openwakeword" => voice::resolve_oww_dir(&state.root).is_some(),
+                "openwakeword" => {
+                    if !oww_runnable {
+                        if !oww_missing_logged {
+                            oww_missing_logged = true;
+                            append_wake_log(
+                                &state.root,
+                                "oww_missing: openWakeWord thiếu Python runtime (onnxruntime) hoặc file ONNX.",
+                            );
+                        }
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        continue;
+                    }
+                    true
+                }
                 "whisper" => false,
-                _ => voice::resolve_oww_dir(&state.root).is_some(),
+                _ => oww_runnable && !oww_failed,
             };
             // Pre-warm whisper-server once when Whisper wake word (or local STT) is enabled.
             if !warmed_up && (!use_oww || vcfg.stt_provider == "local") {
@@ -4272,17 +4677,18 @@ fn spawn_background_voice_loops(app: AppHandle) {
                     stop_ref.store(false, Ordering::SeqCst);
                     let cancel_ref = state.voice.cancel_recording_flag.load(Ordering::SeqCst);
                     if !cancel_ref {
-                        if let Ok(Ok(Some(_))) = tauri::async_runtime::spawn_blocking(move || {
-                            let dummy_cancel = std::sync::atomic::AtomicBool::new(false);
-                            voice::record_utterance(
-                                &mic,
-                                &stop_ref,
-                                &dummy_cancel,
-                                false,
-                                Duration::from_millis(320),
-                            )
-                        })
-                        .await
+                        if let Ok(Ok(voice::CaptureOutcome::Captured(_))) =
+                            tauri::async_runtime::spawn_blocking(move || {
+                                let dummy_cancel = std::sync::atomic::AtomicBool::new(false);
+                                voice::record_utterance(
+                                    &mic,
+                                    &stop_ref,
+                                    &dummy_cancel,
+                                    false,
+                                    Duration::from_millis(320),
+                                )
+                            })
+                            .await
                         {
                             // Headphone barge-in detected!
                             state.voice.playback.stop();
@@ -4320,11 +4726,21 @@ fn spawn_background_voice_loops(app: AppHandle) {
                     Ok(Ok(None)) => continue,
                     Ok(Err(err)) => {
                         append_wake_log(&state.root, &format!("oww_err: {err}"));
-                        tokio::time::sleep(Duration::from_millis(800)).await;
+                        diagnostics::log_event(&state.root, "WARN", "wake", &err);
+                        if vcfg.wake_engine == "auto" {
+                            oww_failed = true;
+                        } else {
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                        }
                         continue;
                     }
                     Err(err) => {
                         append_wake_log(&state.root, &format!("oww_join_err: {err}"));
+                        if vcfg.wake_engine == "auto" {
+                            oww_failed = true;
+                        } else {
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                        }
                         continue;
                     }
                 }
@@ -4461,7 +4877,7 @@ fn spawn_background_voice_loops(app: AppHandle) {
                 .await;
                 state.voice.recording_active.store(false, Ordering::SeqCst);
                 set_tray_recording(&app, false);
-                if let Ok(Ok(Some(cmd_wav))) = follow {
+                if let Ok(Ok(voice::CaptureOutcome::Captured(cmd_wav))) = follow {
                     state
                         .voice
                         .playback
@@ -4551,6 +4967,9 @@ fn main() {
             install_local,
             select_local_model,
             remove_local,
+            get_downloaded_resources,
+            open_in_explorer,
+            delete_downloaded_resource,
             check_app_update,
             install_app_update,
             get_recent_releases,
@@ -4558,6 +4977,8 @@ fn main() {
             open_external_url,
             import_voice_pack,
             download_voice_component,
+            select_stt_model,
+            remove_voice_component,
             remove_voice_pack,
             test_mic,
             test_tts,
@@ -4637,17 +5058,22 @@ fn main() {
                     }
                 });
             let mut loaded_workspaces = Workspaces::load(&root)?;
-            let all_ws_ids: Vec<u32> = loaded_workspaces.entries().iter().map(|w| w.id).collect();
-            for wid in all_ws_ids {
+            let all_ws: Vec<(u32, String)> = loaded_workspaces
+                .entries()
+                .iter()
+                .map(|w| (w.id, w.name.clone()))
+                .collect();
+            for (wid, wname) in all_ws {
                 if let Ok(cfg) = loaded_workspaces.config(wid, &loaded_profile.settings) {
                     let need_apps = wid == workspaces::DEFAULT_ID && cfg.apps.is_empty();
-                    let need_tools = cfg.tools_migrated < 4;
+                    let need_tools = cfg.tools_migrated < 5;
                     if need_apps || need_tools {
                         let detected = if need_apps {
                             windows_tools::discover_installed_apps()
                         } else {
                             BTreeMap::new()
                         };
+                        let preset_key = workspaces::preset_key_for_workspace_name(&wname);
                         let _ = loaded_workspaces.update_config(
                             wid,
                             &loaded_profile.settings,
@@ -4665,7 +5091,12 @@ fn main() {
                                         c.allow_clipboard = true;
                                         c.allow_vision = true;
                                     }
-                                    c.tools_migrated = 4;
+                                }
+                                if c.tools_migrated < 5 {
+                                    if c.skills.is_empty() {
+                                        workspaces::merge_default_skills(&mut c.skills, preset_key);
+                                    }
+                                    c.tools_migrated = 5;
                                 }
                                 Ok(())
                             },
@@ -6216,5 +6647,383 @@ mod tests {
                 "Unexpected UIA error: {err}"
             ),
         }
+    }
+
+    #[test]
+    fn voice_pack_management_piper_sanitize_and_stt_pipeline() {
+        // 1. sanitize_piper_config strips multi-codepoint keys and is idempotent
+        let piper_tmp = tempfile::tempdir().unwrap();
+        let cfg_path = piper_tmp.path().join("vi_VN-vais1000-medium.onnx.json");
+        fs::write(
+            &cfg_path,
+            r#"{
+                "audio": {"sample_rate": 22050},
+                "phoneme_id_map": {
+                    " ": [3],
+                    "a": [14],
+                    "ɪ": [74],
+                    "aɪ": [161],
+                    "aʊ": [162],
+                    "ɔɪ": [163],
+                    "eɪ": [164],
+                    "oʊ": [165]
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(voice::sanitize_piper_config(&cfg_path).unwrap());
+        let cleaned_val: Value =
+            serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+        let pmap = cleaned_val["phoneme_id_map"].as_object().unwrap();
+        assert!(pmap.contains_key(" "));
+        assert!(pmap.contains_key("a"));
+        assert!(pmap.contains_key("ɪ"));
+        assert!(!pmap.contains_key("aɪ"));
+        assert!(!pmap.contains_key("oʊ"));
+        assert!(!voice::sanitize_piper_config(&cfg_path).unwrap());
+
+        // 2. import_pack recognizes ggml-large-v3-turbo-q8_0.bin and OWW runnability checks
+        let imp_tmp = tempfile::tempdir().unwrap();
+        let ext_dir = imp_tmp.path().join("external_pack");
+        fs::create_dir_all(ext_dir.join("whisper/ucrt64/bin")).unwrap();
+        fs::create_dir_all(ext_dir.join("models")).unwrap();
+        fs::write(ext_dir.join("whisper/ucrt64/bin/whisper-server.exe"), b"exe").unwrap();
+        fs::write(ext_dir.join("models/ggml-large-v3-turbo-q8_0.bin"), b"lmgg-data").unwrap();
+        let app_root = imp_tmp.path().join("appdata");
+        let imported = voice::import_pack(&app_root, &ext_dir).unwrap();
+        assert!(imported.is_valid());
+        assert!(imported
+            .stt_model
+            .ends_with("ggml-large-v3-turbo-q8_0.bin"));
+
+        // OWW ONNX alone without Python must NOT report runnable
+        let oww_dir = app_root.join("voice/oww");
+        fs::create_dir_all(&oww_dir).unwrap();
+        fs::write(oww_dir.join("melspectrogram.onnx"), b"onnx").unwrap();
+        fs::write(oww_dir.join("embedding_model.onnx"), b"onnx").unwrap();
+        fs::write(oww_dir.join("hey_jarvis_v0.1.onnx"), b"onnx").unwrap();
+        assert!(voice::resolve_oww_dir(&app_root).is_some());
+        assert!(!voice::is_oww_runnable(&app_root));
+
+        // Adding valid python_exe in pack.json makes OWW runnable
+        let fake_py = imp_tmp.path().join("python.exe");
+        fs::write(&fake_py, b"mz").unwrap();
+        let mut with_py = imported.clone();
+        with_py.python_exe = Some(fake_py);
+        write_json(&app_root.join("voice/pack.json"), &with_py).unwrap();
+        assert!(voice::is_oww_runnable(&app_root));
+
+        // External model cannot be removed by remove_component and remains intact
+        assert!(voice::remove_component(&app_root, "whisper_turbo_q8").is_err());
+        assert!(ext_dir.join("models/ggml-large-v3-turbo-q8_0.bin").is_file());
+
+        // 3. Managed voice_pack_summary, voice_components, Vulkan check, and remove_component fallback
+        let mgr_tmp = tempfile::tempdir().unwrap();
+        let mgr_root = mgr_tmp.path();
+        let vk_dir = mgr_root.join("voice/whisper_vulkan");
+        let cpu_dir = mgr_root.join("voice/whisper");
+        let models_dir = mgr_root.join("voice/models");
+        fs::create_dir_all(&vk_dir).unwrap();
+        fs::create_dir_all(&cpu_dir).unwrap();
+        fs::create_dir_all(&models_dir).unwrap();
+        // Vulkan dll without whisper-server.exe is not ready
+        fs::write(vk_dir.join("ggml-vulkan.dll"), b"dll").unwrap();
+        assert!(!voice::is_whisper_vulkan_ready(mgr_root));
+        fs::write(vk_dir.join("whisper-server.exe"), b"vk").unwrap();
+        fs::write(cpu_dir.join("whisper-server.exe"), b"cpu").unwrap();
+        assert!(voice::is_whisper_vulkan_ready(mgr_root));
+
+        let small_path = models_dir.join("ggml-small-q5_1.bin");
+        let turbo_path = models_dir.join("ggml-large-v3-turbo-q5_0.bin");
+        fs::write(&small_path, b"lmgg-small").unwrap();
+        fs::write(&turbo_path, b"lmgg-turbo").unwrap();
+        let mgr_pack = voice::VoicePack {
+            whisper_server: vk_dir.join("whisper-server.exe"),
+            stt_model: turbo_path.clone(),
+            python_exe: None,
+            python_paths: Vec::new(),
+            hf_home: None,
+            vieneu_onnx_dir: None,
+            vieneu_codec_dir: None,
+            piper_vi: None,
+            piper_en: None,
+        };
+        write_json(&mgr_root.join("voice/pack.json"), &mgr_pack).unwrap();
+
+        let vcfg = voice::VoiceSettings::default();
+        let summary = voice::voice_pack_summary(mgr_root, &vcfg);
+        assert!(summary.stt_ready);
+        assert_eq!(summary.stt_runtime, "vulkan");
+        assert_eq!(summary.active_stt_model, "ggml-large-v3-turbo-q5_0.bin");
+
+        let comps = voice::voice_components(mgr_root, &vcfg);
+        let turbo_comp = comps.iter().find(|c| c.id == "whisper_turbo_q5").unwrap();
+        assert!(turbo_comp.installed && turbo_comp.active && turbo_comp.removable);
+
+        // Removing active turbo model falls back stt_model to ggml-small-q5_1.bin
+        voice::remove_component(mgr_root, "whisper_turbo_q5").unwrap();
+        assert!(!turbo_path.exists());
+        let after_rm = voice::load_pack(mgr_root).unwrap();
+        assert_eq!(after_rm.stt_model, small_path);
+
+        // Removing Vulkan runtime falls back whisper_server to CPU whisper/whisper-server.exe
+        voice::remove_component(mgr_root, "whisper_vulkan_gpu").unwrap();
+        assert!(!voice::is_whisper_vulkan_ready(mgr_root));
+        let after_vk_rm = voice::load_pack(mgr_root).unwrap();
+        assert_eq!(after_vk_rm.whisper_server, cpu_dir.join("whisper-server.exe"));
+
+        // 4. Audio preprocessing (DC removal, 48k/44.1k -> 16k downsample, prepare_speech_pcm),
+        //    STT text sanitization, and prompt app limit
+        let mut dc_pcm = vec![5000i16; 480];
+        dc_pcm[100] = 5400;
+        voice::remove_dc_offset(&mut dc_pcm);
+        assert!(dc_pcm[0].abs() <= 2);
+        assert!((dc_pcm[100] - 400).abs() <= 2);
+
+        let src_48k: Vec<i16> = (0..480).map(|i| ((i % 10) * 100) as i16).collect();
+        let (sr16, down48) = voice::downsample_pcm_to_16k(48_000, &src_48k);
+        assert_eq!(sr16, 16_000);
+        assert_eq!(down48.len(), 160);
+
+        let src_44k = vec![300i16; 4410];
+        let (sr44_out, down44) = voice::downsample_pcm_to_16k(44_100, &src_44k);
+        assert_eq!(sr44_out, 16_000);
+        assert!((down44.len() as isize - 1600).abs() <= 2);
+
+        let mut speech_raw = vec![2000i16; 16_000]; // 1s with +2000 DC offset
+        for (i, s) in speech_raw[4000..9000].iter_mut().enumerate() {
+            *s += if (i / 16) % 2 == 0 { 500 } else { -500 };
+        }
+        let prepared = voice::prepare_speech_pcm(16_000, &speech_raw);
+        let max_prepared = prepared.iter().map(|&x| (x as i32).abs()).max().unwrap_or(0);
+        assert!(max_prepared >= 3500);
+
+        assert_eq!(voice::sanitize_stt_text("  [BLANK_AUDIO]  "), "");
+        assert_eq!(voice::sanitize_stt_text("(music) ♪ ... "), "");
+        assert_eq!(
+            voice::sanitize_stt_text("Hãy subscribe cho kênh Ghiền Mì Gõ"),
+            ""
+        );
+        assert_eq!(
+            voice::sanitize_stt_text("  [âm nhạc]   Mở   Spotify giúp tôi  "),
+            "Mở Spotify giúp tôi"
+        );
+
+        let mut many_apps = BTreeMap::new();
+        for idx in 0..35 {
+            many_apps.insert(format!("CustomApp{idx:02}"), format!("C:\\Apps\\app{idx}.exe"));
+        }
+        let capped_prompt = voice::build_stt_prompt(&many_apps, "vi");
+        assert!(capped_prompt.contains("CustomApp00"));
+        assert!(!capped_prompt.contains("CustomApp30"));
+
+        // 5. VieNeu discovery, voice_components card, and truthful test_tts feedback
+        let vn_tmp = tempfile::tempdir().unwrap();
+        let vn_root = vn_tmp.path();
+        let vn_onnx = vn_tmp.path().join("onnx_int8");
+        let vn_deps = vn_tmp.path().join("vieneu-deps");
+        let vn_py = vn_tmp.path().join("python.exe");
+        let vn_models = vn_root.join("voice/models");
+        let vn_bin = vn_root.join("voice/whisper");
+        fs::create_dir_all(&vn_onnx).unwrap();
+        fs::create_dir_all(&vn_deps).unwrap();
+        fs::create_dir_all(&vn_models).unwrap();
+        fs::create_dir_all(&vn_bin).unwrap();
+        fs::write(&vn_py, b"mz").unwrap();
+        fs::write(vn_bin.join("whisper-server.exe"), b"exe").unwrap();
+        fs::write(vn_models.join("ggml-small-q5_1.bin"), b"lmgg-small").unwrap();
+        let vn_pack = voice::VoicePack {
+            whisper_server: vn_bin.join("whisper-server.exe"),
+            stt_model: vn_models.join("ggml-small-q5_1.bin"),
+            python_exe: Some(vn_py),
+            python_paths: vec![vn_deps],
+            hf_home: None,
+            vieneu_onnx_dir: Some(vn_onnx),
+            vieneu_codec_dir: None,
+            piper_vi: None,
+            piper_en: None,
+        };
+        write_json(&vn_root.join("voice/pack.json"), &vn_pack).unwrap();
+        let discovered = voice::discover_vieneu_runtime(vn_root).unwrap();
+        assert!(discovered.has_vieneu());
+        let vn_summary = voice::voice_pack_summary(vn_root, &vcfg);
+        assert!(vn_summary.vieneu_ready);
+        let vn_comps = voice::voice_components(vn_root, &vcfg);
+        let vn_card = vn_comps.iter().find(|c| c.id == "vieneu_python").unwrap();
+        assert!(vn_card.installed && vn_card.active);
+
+        let fb_msg = format_test_tts_result("Piper Standalone", false, "Hải Đăng");
+        assert!(fb_msg.contains("Chưa kích hoạt gói VieNeu"));
+        assert!(fb_msg.contains("giọng nữ"));
+        assert_eq!(
+            format_test_tts_result("VieNeu TTS", false, "Hải Đăng"),
+            "Đã phát thử qua VieNeu TTS (Hải Đăng)."
+        );
+        assert_eq!(
+            format_test_tts_result("Piper Standalone", false, "Piper (Nhẹ)"),
+            "Đã phát thử qua Piper Standalone (Piper (Nhẹ))."
+        );
+    }
+
+    #[test]
+    fn downloaded_resources_inventory_and_reveal_path_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        let qwen_dir = root.join("qwen");
+        let rt_dir = qwen_dir.join("runtime");
+        fs::create_dir_all(&rt_dir).unwrap();
+        fs::write(qwen_dir.join("Qwen3.5-4B-Q4_K_M.gguf"), vec![0u8; 16]).unwrap();
+        fs::write(qwen_dir.join("custom-test.gguf"), vec![0u8; 8]).unwrap();
+        fs::write(rt_dir.join("llama-server.exe"), vec![0u8; 12]).unwrap();
+
+        let vk_dir = root.join("voice/whisper_vulkan");
+        let models_dir = root.join("voice/models");
+        let piper_dir = root.join("voice/piper");
+        let oww_dir = root.join("voice/oww");
+        let updates_dir = root.join("updates");
+        fs::create_dir_all(&vk_dir).unwrap();
+        fs::create_dir_all(&models_dir).unwrap();
+        fs::create_dir_all(&piper_dir).unwrap();
+        fs::create_dir_all(&oww_dir).unwrap();
+        fs::create_dir_all(&updates_dir).unwrap();
+
+        fs::write(vk_dir.join("whisper-server.exe"), vec![0u8; 10]).unwrap();
+        fs::write(models_dir.join("ggml-small-q5_1.bin"), vec![0u8; 20]).unwrap();
+        fs::write(piper_dir.join("piper.exe"), vec![0u8; 14]).unwrap();
+        fs::write(piper_dir.join("vi_VN-vais1000-medium.onnx"), vec![0u8; 30]).unwrap();
+        fs::write(piper_dir.join("vi_VN-vais1000-medium.onnx.json"), vec![0u8; 10]).unwrap();
+        fs::write(oww_dir.join("melspectrogram.onnx"), vec![0u8; 4]).unwrap();
+        fs::write(oww_dir.join("embedding_model.onnx"), vec![0u8; 4]).unwrap();
+        fs::write(oww_dir.join("hey_jarvis_v0.1.onnx"), vec![0u8; 4]).unwrap();
+        fs::write(updates_dir.join("Jarvis-update-setup.exe"), vec![0u8; 24]).unwrap();
+
+        let settings = Settings::default();
+        let overview = resources::collect_downloaded_resources(root, &settings);
+        assert!(overview.total_managed_bytes > 0);
+        assert!(!overview.root_dir.starts_with(r"\\?\"));
+        assert!(overview.folders.iter().any(|f| f.id == "llm" && f.exists));
+        assert!(overview.folders.iter().any(|f| f.id == "voice" && f.exists));
+        assert!(overview.folders.iter().any(|f| f.id == "updates" && f.exists));
+
+        let categories: Vec<&str> = overview.items.iter().map(|i| i.category.as_str()).collect();
+        for expected in [
+            "llm_model",
+            "llm_runtime",
+            "stt_runtime",
+            "stt_model",
+            "tts",
+            "wake",
+            "update",
+        ] {
+            assert!(
+                categories.contains(&expected),
+                "Missing expected category {expected} in {categories:?}"
+            );
+        }
+        let qwen_item = overview.items.iter().find(|i| i.id == "llm_qwen3.5-4b").unwrap();
+        assert_eq!(qwen_item.size_bytes, 16);
+        assert!(qwen_item.active && qwen_item.removable);
+        assert!(!qwen_item.path.starts_with(r"\\?\"));
+
+        let local_models = local::views(&qwen_dir, &settings.local_model);
+        let qwen_view = local_models.iter().find(|m| m.id == "qwen3.5-4b").unwrap();
+        assert!(qwen_view.path.as_deref().is_some_and(|p| p.ends_with("Qwen3.5-4B-Q4_K_M.gguf")));
+        assert_eq!(qwen_view.disk_bytes, Some(16));
+
+        // validate_reveal_path accepts files and directories strictly inside root
+        let file_str = qwen_item.path.clone();
+        let (file_canon, file_is_dir) =
+            resources::validate_reveal_path(root, &settings, &file_str).unwrap();
+        assert!(!file_is_dir);
+        assert!(file_canon.is_file());
+
+        let dir_str = resources::clean_display_path(&models_dir);
+        let (dir_canon, dir_is_dir) =
+            resources::validate_reveal_path(root, &settings, &dir_str).unwrap();
+        assert!(dir_is_dir);
+        assert!(dir_canon.is_dir());
+
+        // Reject paths outside Jarvis resource scope and traversal attempts
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("secret.txt");
+        fs::write(&outside_file, b"nope").unwrap();
+        assert!(resources::validate_reveal_path(
+            root,
+            &settings,
+            &outside_file.to_string_lossy()
+        )
+        .is_err());
+        assert!(resources::validate_reveal_path(
+            root,
+            &settings,
+            r"..\..\Windows\System32"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn default_skills_pack_budget_merge_and_presets() {
+        let defaults = workspaces::default_skills_for_preset("default");
+        assert_eq!(defaults.len(), 8);
+        let mut total_bytes = 0usize;
+        for skill in &defaults {
+            assert!(!skill.name.is_empty());
+            assert!(!skill.content.trim().is_empty());
+            assert!(skill.content.len() <= workspaces::MAX_TEXT);
+            total_bytes += skill.content.len();
+        }
+        assert!(
+            total_bytes <= workspaces::MAX_TEXT,
+            "All 8 default skills combined ({total_bytes} bytes) exceed MAX_TEXT ({})",
+            workspaces::MAX_TEXT
+        );
+
+        let is_enabled = |skills: &[Skill], name: &str| {
+            skills
+                .iter()
+                .find(|s| s.name == name)
+                .is_some_and(|s| s.enabled)
+        };
+        assert!(is_enabled(&defaults, "system-doctor"));
+        assert!(is_enabled(&defaults, "dev-copilot"));
+
+        let work = workspaces::default_skills_for_preset("work");
+        assert!(is_enabled(&work, "dev-copilot"));
+        assert!(is_enabled(&work, "research-brief"));
+
+        let play = workspaces::default_skills_for_preset("play");
+        assert!(is_enabled(&play, "gaming-companion"));
+        assert!(!is_enabled(&play, "dev-copilot"));
+
+        assert_eq!(workspaces::preset_key_for_workspace_name("Làm việc"), "work");
+        assert_eq!(workspaces::preset_key_for_workspace_name("Giải trí"), "play");
+        assert_eq!(workspaces::preset_key_for_workspace_name("Mặc định"), "default");
+
+        let mut merged = vec![
+            Skill {
+                name: "custom-skill".into(),
+                content: "Custom instructions".into(),
+                enabled: true,
+            },
+            Skill {
+                name: "dev-copilot".into(),
+                content: "User customized dev-copilot".into(),
+                enabled: false,
+            },
+        ];
+        let added = workspaces::merge_default_skills(&mut merged, "work");
+        assert_eq!(added, 7);
+        assert_eq!(merged.len(), 9);
+        assert_eq!(
+            merged
+                .iter()
+                .find(|s| s.name == "dev-copilot")
+                .unwrap()
+                .content,
+            "User customized dev-copilot"
+        );
+        // Second call adds nothing (no duplicates)
+        assert_eq!(workspaces::merge_default_skills(&mut merged, "work"), 0);
     }
 }
