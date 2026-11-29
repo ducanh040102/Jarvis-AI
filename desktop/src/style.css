@@ -176,7 +176,7 @@ article p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0 0; lin
 .step-duration { margin-left: auto; color: var(--muted); font-size: .78rem; }
 .mcp-json-box { margin-top: 10px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
 .mcp-item-info { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.mcp-meta { display: block; width: 100%; font-size: .8rem; color: var(--muted); font-family: Consolas, "Segoe UI", monospace; }
+.mcp-meta { display: block; width: 100%; font-size: .8rem; color: var(--muted); font-family: Consolas, "Segoe UI", monospace; white-space: pre-wrap; word-break: break-word; }
 .mcp-ok { color: var(--accent); }
 .mcp-runtime-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin: 8px 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
 .mcp-runtime-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
@@ -225,6 +225,7 @@ article p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0 0; lin
 .voice-pack-card { display: flex; flex-direction: column; gap: 5px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
 .voice-pack-card.installed { border-color: color-mix(in srgb, var(--line) 65%, var(--accent)); }
 .voice-pack-card.active { border-color: color-mix(in srgb, var(--accent) 75%, var(--line)); box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 25%, transparent); }
+.voice-pack-card.highlight-target { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent); transition: box-shadow .2s ease, border-color .2s ease; }
 .voice-pack-meta { font-size: .76rem; color: var(--muted); }
 .voice-pack-note { margin: 0; font-size: .77rem; color: #f59e0b; line-height: 1.35; }
 .voice-pack-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }

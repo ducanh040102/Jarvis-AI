@@ -1350,7 +1350,7 @@ fn format_test_tts_result(engine_used: &str, english: bool, chosen_voice: &str) 
     if !english && chosen_voice != "Piper (Nhẹ)" {
         if engine_used == "Piper Standalone" {
             return format!(
-                "Chưa kích hoạt gói VieNeu cho giọng “{chosen_voice}” — đã phát dự phòng bằng Piper Standalone (giọng nữ vi_VN-vais1000-medium)."
+                "Đã phát thử qua {engine_used} (giọng nữ mặc định). Chưa kích hoạt gói VieNeu cho giọng “{chosen_voice}” — hãy bấm “Tải & Cài tự động” ở thẻ VieNeu phía trên."
             );
         }
         if engine_used == "Windows SAPI" {
@@ -7025,5 +7025,244 @@ mod tests {
         );
         // Second call adds nothing (no duplicates)
         assert_eq!(workspaces::merge_default_skills(&mut merged, "work"), 0);
+    }
+
+    #[test]
+    fn managed_vieneu_layout_discovery_components_resources_and_remove() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let vcfg = voice::VoiceSettings::default();
+
+        // 1. Before python_onnx_runtime is installed: prerequisite is enforced
+        assert!(!voice::has_python_onnx_runtime(root));
+        let pre_comps = voice::voice_components(root, &vcfg);
+        let pre_py = pre_comps.iter().find(|c| c.id == "python_onnx_runtime").unwrap();
+        let pre_vn = pre_comps.iter().find(|c| c.id == "vieneu_python").unwrap();
+        let pre_oww = pre_comps.iter().find(|c| c.id == "openwakeword").unwrap();
+        assert!(!pre_py.installed && pre_py.requires.is_none() && pre_py.requires_ready);
+        assert_eq!(pre_vn.requires.as_deref(), Some("python_onnx_runtime"));
+        assert!(!pre_vn.requires_ready);
+        assert_eq!(pre_oww.requires.as_deref(), Some("python_onnx_runtime"));
+        assert!(!pre_oww.requires_ready);
+
+        let tx = tauri::ipc::Channel::new(|_| Ok(()));
+        let vn_err = tauri::async_runtime::block_on(voice::download_component(
+            root,
+            "vieneu_python",
+            &tx,
+        ))
+        .unwrap_err();
+        assert!(vn_err.contains("Python 3.12 + ONNX Runtime"));
+        let oww_err = tauri::async_runtime::block_on(voice::download_component(
+            root,
+            "openwakeword",
+            &tx,
+        ))
+        .unwrap_err();
+        assert!(oww_err.contains("Python 3.12 + ONNX Runtime"));
+
+        // 2. Installing shared python_onnx_runtime makes OWW runnable on its own
+        let py_dir = root.join("voice/python/cpython-3.12.0");
+        let py_deps = root.join("voice/py-deps");
+        let oww_dir = root.join("voice/oww");
+        fs::create_dir_all(&py_dir).unwrap();
+        fs::create_dir_all(py_deps.join("onnxruntime")).unwrap();
+        fs::create_dir_all(py_deps.join("numpy")).unwrap();
+        fs::create_dir_all(&oww_dir).unwrap();
+        fs::write(py_dir.join("python.exe"), vec![0u8; 32]).unwrap();
+        for fname in [
+            "melspectrogram.onnx",
+            "embedding_model.onnx",
+            "hey_jarvis_v0.1.onnx",
+        ] {
+            fs::write(oww_dir.join(fname), vec![3u8; 16]).unwrap();
+        }
+        assert!(voice::is_managed_python_onnx_ready(root));
+        assert!(voice::is_oww_runnable(root));
+
+        let mid_comps = voice::voice_components(root, &vcfg);
+        assert!(
+            mid_comps
+                .iter()
+                .find(|c| c.id == "python_onnx_runtime")
+                .unwrap()
+                .installed
+        );
+        assert!(
+            mid_comps
+                .iter()
+                .find(|c| c.id == "vieneu_python")
+                .unwrap()
+                .requires_ready
+        );
+        assert!(
+            mid_comps
+                .iter()
+                .find(|c| c.id == "openwakeword")
+                .unwrap()
+                .requires_ready
+        );
+
+        // 3. Adding VieNeu models + deps activates VieNeu alongside shared py-deps
+        let deps_dir = root.join("voice/vieneu-deps/vieneu");
+        let onnx_dir = root.join("voice/vieneu/onnx_int8");
+        let codec_dir = root.join("voice/vieneu/codec");
+        fs::create_dir_all(&deps_dir).unwrap();
+        fs::create_dir_all(&onnx_dir).unwrap();
+        fs::create_dir_all(&codec_dir).unwrap();
+
+        fs::write(deps_dir.join("__init__.py"), b"from .factory import Vieneu\n").unwrap();
+        for fname in [
+            "config.json",
+            "tokenizer.json",
+            "vieneu_prefill.onnx",
+            "vieneu_decode_step.onnx",
+            "vieneu_acoustic_cached.onnx",
+            "vieneu_backbone_shared.data",
+            "vieneu_v3_heads.npz",
+        ] {
+            fs::write(onnx_dir.join(fname), vec![1u8; 24]).unwrap();
+        }
+        for fname in [
+            "codec_browser_onnx_meta.json",
+            "moss_audio_tokenizer_decode_full.onnx",
+            "moss_audio_tokenizer_decode_step.onnx",
+            "moss_audio_tokenizer_decode_shared.data",
+        ] {
+            fs::write(codec_dir.join(fname), vec![2u8; 20]).unwrap();
+        }
+
+        // Works without pack.json
+        assert!(voice::is_managed_vieneu_ready(root));
+        let rt = voice::discover_vieneu_runtime(root).unwrap();
+        assert!(rt.has_vieneu());
+        assert_eq!(rt.vieneu_onnx_dir.as_deref(), Some(onnx_dir.as_path()));
+        assert_eq!(rt.vieneu_codec_dir.as_deref(), Some(codec_dir.as_path()));
+        assert!(rt.python_paths.contains(&root.join("voice/vieneu-deps")));
+        assert!(rt.python_paths.contains(&py_deps));
+
+        let comps = voice::voice_components(root, &vcfg);
+        let vn_card = comps.iter().find(|c| c.id == "vieneu_python").unwrap();
+        assert!(vn_card.installed && vn_card.active && vn_card.removable);
+        assert!(vn_card.disk_bytes.is_some_and(|b| b > 0));
+        assert!(vn_card.path.is_some());
+
+        let settings = Settings::default();
+        let overview = resources::collect_downloaded_resources(root, &settings);
+        let py_res = overview
+            .items
+            .iter()
+            .find(|i| i.id == "runtime_python_onnx")
+            .unwrap();
+        assert!(py_res.managed && py_res.removable);
+        let vn_res = overview
+            .items
+            .iter()
+            .find(|i| i.id == "tts_vieneu_python")
+            .unwrap();
+        assert!(vn_res.managed && vn_res.removable);
+        assert_eq!(vn_res.remove_kind, "voice_component");
+        assert_eq!(vn_res.remove_target, "vieneu_python");
+
+        // extract_uv_zip unpacks nested uv.exe cleanly
+        let zip_path = root.join("uv-test.zip");
+        {
+            let file = fs::File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("uv-x86_64/uv.exe", opts).unwrap();
+            writer.write_all(b"MZUVTEST").unwrap();
+            writer.finish().unwrap();
+        }
+        let tools_dir = root.join("voice/tools");
+        let uv_exe = voice::extract_uv_zip(&zip_path, &tools_dir).unwrap();
+        assert!(uv_exe.is_file());
+
+        // 4. Removing vieneu_python removes VieNeu but preserves python_onnx_runtime & OWW
+        let rm_vn = voice::remove_component(root, "vieneu_python").unwrap();
+        assert!(rm_vn.contains("VieNeu"));
+        assert!(!voice::is_managed_vieneu_ready(root));
+        assert!(!root.join("voice/vieneu").exists());
+        assert!(!root.join("voice/vieneu-deps").exists());
+        assert!(voice::is_managed_python_onnx_ready(root));
+        assert!(voice::is_oww_runnable(root));
+
+        // 5. Removing python_onnx_runtime cleans python, py-deps, and tools
+        let rm_py = voice::remove_component(root, "python_onnx_runtime").unwrap();
+        assert!(rm_py.contains("Python"));
+        assert!(!voice::is_managed_python_onnx_ready(root));
+        assert!(!voice::is_oww_runnable(root));
+        assert!(!root.join("voice/python").exists());
+        assert!(!root.join("voice/py-deps").exists());
+        assert!(!root.join("voice/tools").exists());
+    }
+
+    #[test]
+    fn mcp_stdio_eof_includes_stderr_tail() {
+        assert_eq!(mcp::format_mcp_stderr_snippet(b"   \n\r\n "), None);
+        let many_lines = format!(
+            "Error: Cannot find module 'demo'\n{}",
+            (1..=18)
+                .map(|i| format!("line-{i}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let snippet = mcp::format_mcp_stderr_snippet(many_lines.as_bytes()).unwrap();
+        assert!(snippet.contains("Error: Cannot find module 'demo'"));
+        assert!(!snippet.contains("line-1\n"));
+        assert!(snippet.contains("line-18"));
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let fake_npx_hash = root
+            .join("npm-cache")
+            .join("_npx")
+            .join("de2bd410102f5eda");
+        fs::create_dir_all(&fake_npx_hash).unwrap();
+        let fake_err = format!(
+            "Error: Cannot find module '{}'\ncode: 'MODULE_NOT_FOUND'",
+            fake_npx_hash
+                .join("node_modules")
+                .join("pkg")
+                .join("index.js")
+                .display()
+        );
+        assert_eq!(
+            mcp::extract_corrupt_npx_cache_dir(&fake_err),
+            Some(fake_npx_hash)
+        );
+        assert_eq!(
+            mcp::extract_corrupt_npx_cache_dir("Error: Cannot find module 'C:\\other\\foo.js'"),
+            None
+        );
+
+        let mgr = mcp::McpManager::default();
+        let client = reqwest::Client::new();
+        tauri::async_runtime::block_on(async {
+            mgr.upsert_server(
+                root,
+                mcp::McpServerInput {
+                    id: "broken-cmd".into(),
+                    name: "Broken CMD".into(),
+                    transport: "stdio".into(),
+                    command: "cmd".into(),
+                    args: vec![
+                        "/C".into(),
+                        "echo mcp_test_stderr_boom 1>&2 & exit /b 2".into(),
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+            let err = mgr
+                .refresh_server_tools(root, &client, "broken-cmd")
+                .await
+                .unwrap_err();
+            assert!(err.contains("EOF"), "unexpected err: {err}");
+            assert!(err.contains("mã thoát: 2"), "unexpected err: {err}");
+            assert!(err.contains("mcp_test_stderr_boom"), "unexpected err: {err}");
+        });
     }
 }

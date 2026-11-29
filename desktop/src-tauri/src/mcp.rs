@@ -23,6 +23,8 @@ use tokio::{
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_TOOL_OUTPUT_CHARS: usize = 16_000;
+const MAX_STDERR_TAIL_BYTES: usize = 4096;
+const MAX_STDERR_SNIPPET_CHARS: usize = 1000;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct McpServerEntry {
@@ -51,7 +53,7 @@ pub struct McpStoreFile {
     pub servers: Vec<McpServerEntry>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct McpTool {
     pub name: String,
     pub description: String,
@@ -222,35 +224,204 @@ struct StdioSession {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    stderr_tail: Arc<Mutex<Vec<u8>>>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
     next_id: AtomicU64,
+}
+
+impl Drop for StdioSession {
+    fn drop(&mut self) {
+        if let Some(handle) = self.stderr_task.take() {
+            handle.abort();
+        }
+    }
+}
+
+pub fn format_mcp_stderr_snippet(raw: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(raw);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let start = lines.len().saturating_sub(14);
+    let mut selected: Vec<&str> = lines[start..].to_vec();
+    // Preserve the headline `Error: ...` line if a Node/Python stack trace pushed it just above the tail window.
+    if start > 0 {
+        if let Some(err_line) = lines[..start]
+            .iter()
+            .rfind(|l| l.starts_with("Error:") || l.starts_with("error:") || l.starts_with("Cannot "))
+        {
+            if !selected.contains(err_line) {
+                selected.insert(0, err_line);
+            }
+        }
+    }
+    let joined = selected.join("\n");
+    let chars: Vec<char> = joined.chars().collect();
+    if chars.len() <= MAX_STDERR_SNIPPET_CHARS {
+        Some(joined)
+    } else {
+        let tail: String = chars[chars.len() - MAX_STDERR_SNIPPET_CHARS..].iter().collect();
+        Some(format!("...{tail}"))
+    }
+}
+
+/// Detects a corrupted `_npx/<hex>` cache folder mentioned in Node `MODULE_NOT_FOUND` stderr output.
+pub fn extract_corrupt_npx_cache_dir(stderr: &str) -> Option<std::path::PathBuf> {
+    if !stderr.contains("MODULE_NOT_FOUND") && !stderr.contains("Cannot find module") {
+        return None;
+    }
+    for marker in [
+        r"\npm-cache\_npx\",
+        "/npm-cache/_npx/",
+        r"\.npm\_npx\",
+        "/.npm/_npx/",
+    ] {
+        let Some(pos) = stderr.find(marker) else {
+            continue;
+        };
+        let hash_start = pos + marker.len();
+        let rest = &stderr[hash_start..];
+        let hash_len = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_hexdigit())
+            .count();
+        if !(8..=32).contains(&hash_len) {
+            continue;
+        }
+        let next_byte = rest.as_bytes().get(hash_len).copied();
+        if !matches!(next_byte, Some(b'\\') | Some(b'/')) {
+            continue;
+        }
+        let before = &stderr[..pos];
+        let path_start = before
+            .rfind(['\'', '"', '`', '(', '\n', '\r'])
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let dir_str = stderr[path_start..hash_start + hash_len].trim();
+        let candidate = std::path::PathBuf::from(dir_str);
+        if candidate.is_dir()
+            && candidate
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                == Some("_npx")
+        {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 impl StdioSession {
     async fn connect(entry: &McpServerEntry) -> Outcome<Self> {
+        let cmd_lower = entry.command.trim().to_ascii_lowercase();
+        let is_npx = matches!(cmd_lower.as_str(), "npx" | "npx.cmd");
+        match Self::connect_once(entry).await {
+            Ok(session) => Ok(session),
+            Err((err, stderr_text)) => {
+                if is_npx {
+                    if let Some(broken_dir) = extract_corrupt_npx_cache_dir(&stderr_text) {
+                        if std::fs::remove_dir_all(&broken_dir).is_ok() {
+                            return Self::connect_once(entry).await.map_err(|(e, _)| e);
+                        }
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn connect_once(entry: &McpServerEntry) -> Result<Self, (String, String)> {
         let cmd_trimmed = entry.command.trim();
         if cmd_trimmed.is_empty() {
-            return Err(format!("MCP server '{}' thiếu lệnh khởi chạy.", entry.name));
+            return Err((
+                format!("MCP server '{}' thiếu lệnh khởi chạy.", entry.name),
+                String::new(),
+            ));
         }
-        let envs = decrypt_map(&entry.encrypted_env)?;
-        let child = spawn_mcp_process(cmd_trimmed, &entry.args, &entry.cwd, &envs)?;
-        let mut child = child;
+        let envs = decrypt_map(&entry.encrypted_env).map_err(|e| (e, String::new()))?;
+        let mut child = spawn_mcp_process(cmd_trimmed, &entry.args, &entry.cwd, &envs)
+            .map_err(|e| (e, String::new()))?;
         let stdin = child
             .stdin
             .take()
-            .ok_or_else(|| "Không mở được stdin của tiến trình MCP.".to_owned())?;
+            .ok_or_else(|| ("Không mở được stdin của tiến trình MCP.".to_owned(), String::new()))?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| "Không mở được stdout của tiến trình MCP.".to_owned())?;
+            .ok_or_else(|| ("Không mở được stdout của tiến trình MCP.".to_owned(), String::new()))?;
+        let stderr_tail = Arc::new(Mutex::new(Vec::new()));
+        let stderr_task = child.stderr.take().map(|mut stderr| {
+            let tail = Arc::clone(&stderr_tail);
+            tokio::spawn(async move {
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match stderr.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let mut guard = tail.lock().unwrap();
+                            guard.extend_from_slice(&chunk[..n]);
+                            if guard.len() > MAX_STDERR_TAIL_BYTES {
+                                let excess = guard.len() - MAX_STDERR_TAIL_BYTES;
+                                guard.drain(..excess);
+                            }
+                        }
+                    }
+                }
+            })
+        });
 
         let mut session = Self {
             child,
             stdin,
             stdout: BufReader::new(stdout),
+            stderr_tail,
+            stderr_task,
             next_id: AtomicU64::new(1),
         };
-        session.initialize().await?;
+        if let Err(err) = session.initialize().await {
+            let raw_stderr = {
+                let guard = session.stderr_tail.lock().unwrap();
+                String::from_utf8_lossy(&guard).into_owned()
+            };
+            return Err((err, raw_stderr));
+        }
         Ok(session)
+    }
+
+    async fn enrich_stdio_error(&mut self, base_err: String) -> String {
+        // Give the background stderr reader a brief moment to flush remaining bytes on process exit.
+        for _ in 0..10 {
+            let finished = self
+                .stderr_task
+                .as_ref()
+                .map(|h| h.is_finished())
+                .unwrap_or(true);
+            if finished {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let exit_note = match self.child.try_wait() {
+            Ok(Some(status)) => match status.code() {
+                Some(code) => format!(" (mã thoát: {code})"),
+                None => " (đã kết thúc)".into(),
+            },
+            _ => String::new(),
+        };
+        let snippet = {
+            let guard = self.stderr_tail.lock().unwrap();
+            format_mcp_stderr_snippet(&guard)
+        };
+        match snippet {
+            Some(detail) => format!("{base_err}{exit_note}\nChi tiết stderr:\n{detail}"),
+            None => format!("{base_err}{exit_note}"),
+        }
     }
 
     async fn initialize(&mut self) -> Outcome<()> {
@@ -262,12 +433,22 @@ impl StdioSession {
                 "version": "0.5.0"
             }
         });
-        let _ = tokio::time::timeout(
+        match tokio::time::timeout(
             Duration::from_secs(20),
             self.request("initialize", Some(init_params)),
         )
         .await
-        .map_err(|_| "Quá thời gian chờ (20s) khi khởi tạo MCP stdio server.".to_owned())??;
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                return Err(self
+                    .enrich_stdio_error(
+                        "Quá thời gian chờ (20s) khi khởi tạo MCP stdio server.".into(),
+                    )
+                    .await);
+            }
+        }
 
         self.notify("notifications/initialized", None).await?;
         Ok(())
@@ -283,14 +464,17 @@ impl StdioSession {
         }
         let mut raw = serde_json::to_vec(&msg).map_err(|e| e.to_string())?;
         raw.push(b'\n');
-        self.stdin
-            .write_all(&raw)
-            .await
-            .map_err(|e| format!("Lỗi ghi dữ liệu tới MCP server: {e}"))?;
-        self.stdin
-            .flush()
-            .await
-            .map_err(|e| format!("Lỗi flush dữ liệu tới MCP server: {e}"))
+        if let Err(e) = self.stdin.write_all(&raw).await {
+            return Err(self
+                .enrich_stdio_error(format!("Lỗi ghi dữ liệu tới MCP server: {e}"))
+                .await);
+        }
+        if let Err(e) = self.stdin.flush().await {
+            return Err(self
+                .enrich_stdio_error(format!("Lỗi flush dữ liệu tới MCP server: {e}"))
+                .await);
+        }
+        Ok(())
     }
 
     async fn request(&mut self, method: &str, params: Option<Value>) -> Outcome<Value> {
@@ -305,17 +489,22 @@ impl StdioSession {
         }
         let mut raw = serde_json::to_vec(&msg).map_err(|e| e.to_string())?;
         raw.push(b'\n');
-        self.stdin
-            .write_all(&raw)
-            .await
-            .map_err(|e| format!("Tiến trình MCP đã đóng kết nối: {e}"))?;
-        self.stdin
-            .flush()
-            .await
-            .map_err(|e| format!("Lỗi flush tới tiến trình MCP: {e}"))?;
+        if let Err(e) = self.stdin.write_all(&raw).await {
+            return Err(self
+                .enrich_stdio_error(format!("Tiến trình MCP đã đóng kết nối: {e}"))
+                .await);
+        }
+        if let Err(e) = self.stdin.flush().await {
+            return Err(self
+                .enrich_stdio_error(format!("Lỗi flush tới tiến trình MCP: {e}"))
+                .await);
+        }
 
         loop {
-            let incoming = read_stdio_jsonrpc_message(&mut self.stdout).await?;
+            let incoming = match read_stdio_jsonrpc_message(&mut self.stdout).await {
+                Ok(msg) => msg,
+                Err(err) => return Err(self.enrich_stdio_error(err).await),
+            };
             // Respond to server-initiated ping if any so connection stays alive
             if incoming.get("method").and_then(Value::as_str) == Some("ping")
                 && incoming.get("id").is_some()
@@ -365,7 +554,7 @@ fn spawn_mcp_process(
         c.args(prog_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .creation_flags(CREATE_NO_WINDOW);
         if !cwd.trim().is_empty() {

@@ -19,11 +19,11 @@ interface VoiceComponentView {
   id: string; group: string; name: string; subtitle: string; description: string;
   size_label: string; disk_bytes?: number | null; filename: string;
   installed: boolean; active: boolean; removable: boolean; note: string;
-  path?: string | null;
+  path?: string | null; requires?: string | null; requires_ready: boolean;
 }
 interface VoicePackSummary {
   stt_ready: boolean; stt_runtime: string; active_stt_model: string;
-  python_tts_ready: boolean; vieneu_ready: boolean;
+  python_onnx_ready: boolean; python_tts_ready: boolean; vieneu_ready: boolean;
   piper_vi_ready: boolean; piper_en_ready: boolean;
   oww_models_ready: boolean; oww_runnable: boolean;
   imported_source?: string | null; total_managed_bytes: number;
@@ -1550,6 +1550,7 @@ async function bootMainApp() {
       case "llm_runtime": return "Runtime AI cục bộ";
       case "stt_runtime": return "Runtime STT";
       case "stt_model": return "Model nhận diện giọng";
+      case "voice_runtime": return "Nền tảng Python ONNX";
       case "tts": return "Giọng đọc (TTS)";
       case "wake": return "Từ đánh thức";
       case "update": return "Bản cập nhật";
@@ -1561,6 +1562,8 @@ async function bootMainApp() {
     if (filter === "all") return true;
     if (filter === "llm") return category === "llm_model" || category === "llm_runtime";
     if (filter === "stt") return category === "stt_runtime" || category === "stt_model";
+    if (filter === "tts") return category === "tts" || category === "voice_runtime";
+    if (filter === "wake") return category === "wake" || category === "voice_runtime";
     return category === filter;
   }
 
@@ -1746,7 +1749,9 @@ async function bootMainApp() {
     if (chosenProvider === "piper_standalone" && chosenVi !== "Piper (Nhẹ)") {
       hintEl.textContent = `Nguồn TTS đang khóa ở “Piper Standalone” (chỉ có 1 giọng nữ vi_VN-vais1000-medium), nên giọng “${chosenVi}” sẽ không được áp dụng. Chọn “Tự động” hoặc “Gói Python cục bộ” để dùng ${chosenVi}.`;
     } else if (!sum?.vieneu_ready && chosenVi !== "Piper (Nhẹ)") {
-      hintEl.textContent = `Giọng “${chosenVi}” thuộc gói VieNeu Python (hiện chưa phát hiện trên máy); khi phát sẽ tự dùng ${sum?.piper_vi_ready ? "Piper Standalone (giọng nữ)" : "Windows SAPI"}.`;
+      hintEl.textContent = sum?.python_onnx_ready
+        ? `Giọng “${chosenVi}” thuộc gói VieNeu-TTS v3 Turbo (chưa cài) — bấm “Tải & Cài” ở thẻ VieNeu phía trên để dùng giọng này; hiện tạm phát bằng ${sum?.piper_vi_ready ? "Piper Standalone (giọng nữ)" : "Windows SAPI"}.`
+        : `Giọng “${chosenVi}” cần “Python 3.12 + ONNX Runtime” (mục 1) rồi cài “VieNeu-TTS v3 Turbo” (mục 3); hiện tạm phát bằng ${sum?.piper_vi_ready ? "Piper Standalone (giọng nữ)" : "Windows SAPI"}.`;
     } else if (sum?.vieneu_ready) {
       hintEl.textContent = "Gói Python VieNeu đang sẵn sàng (Hải Đăng & Thiện Minh: giọng Nam · Trúc Ly, Mai Anh, Thùy Dung: giọng Nữ).";
     } else {
@@ -1804,12 +1809,17 @@ async function bootMainApp() {
       : sum.piper_vi_ready
         ? mkHealthPill("TTS Việt: Piper Standalone", "ok")
         : mkHealthPill("TTS Việt: Windows SAPI dự phòng", "");
+    const pyOnnxPill = sum.python_onnx_ready
+      ? mkHealthPill("Python ONNX: Sẵn sàng", "ok")
+      : (sum.oww_models_ready
+        ? mkHealthPill("Python ONNX: Chưa cài (OWW cần gói này)", "warn")
+        : mkHealthPill("Python ONNX: Chưa cài", ""));
     const owwPill = sum.oww_runnable
       ? mkHealthPill("Wake: openWakeWord sẵn sàng", "ok")
       : sum.oww_models_ready
-        ? mkHealthPill("Wake: OWW thiếu Python (dùng Whisper)", "")
+        ? mkHealthPill("Wake: OWW thiếu Python ONNX (dùng Whisper)", "")
         : mkHealthPill("Wake: Whisper", "");
-    const pills = [sttPill, ttsPill, owwPill];
+    const pills = [sttPill, ttsPill, pyOnnxPill, owwPill];
     if (sum.total_managed_bytes > 0) {
       pills.push(mkHealthPill(`Dung lượng: ${formatBytes(sum.total_managed_bytes)}`, ""));
     }
@@ -1820,11 +1830,21 @@ async function bootMainApp() {
 
     const grid = el("voice-components-grid");
     const groups: { key: string; title: string }[] = [
-      { key: "stt_runtime", title: "1. Bộ tăng tốc nhận dạng (STT Runtime)" },
+      { key: "stt_runtime", title: "1. Nền tảng Runtime (STT GPU & Python ONNX)" },
       { key: "stt_model", title: "2. Model nhận diện giọng nói (Whisper Offline)" },
-      { key: "tts", title: "3. Giọng đọc phản hồi Offline (Piper Standalone)" },
+      { key: "tts", title: "3. Giọng đọc phản hồi Offline (VieNeu & Piper)" },
       { key: "wake", title: "4. Từ đánh thức rảnh tay (Wake Word)" },
     ];
+
+    const jumpToVoiceComponent = (targetId: string, msg: string) => {
+      el("voice-download-status").textContent = msg;
+      const target = document.getElementById(`voice-card-${targetId}`);
+      if (target) {
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+        target.classList.add("highlight-target");
+        window.setTimeout(() => target.classList.remove("highlight-target"), 1800);
+      }
+    };
 
     const nodes: HTMLElement[] = [];
     for (const grp of groups) {
@@ -1839,6 +1859,7 @@ async function bootMainApp() {
       section.className = "voice-pack-grid";
       for (const comp of items) {
         const card = document.createElement("article");
+        card.id = `voice-card-${comp.id}`;
         card.className = `voice-pack-card${comp.installed ? " installed" : ""}${comp.active ? " active" : ""}`;
 
         const head = document.createElement("div");
@@ -1877,6 +1898,49 @@ async function bootMainApp() {
         actions.className = "voice-pack-actions";
 
         if (!comp.installed) {
+          const missingPrereq = !!comp.requires && !comp.requires_ready;
+          if (missingPrereq) {
+            const lockedBtn = document.createElement("button");
+            lockedBtn.type = "button";
+            lockedBtn.className = "secondary";
+            lockedBtn.textContent = "Tải & Cài (chờ Python ONNX)";
+            lockedBtn.disabled = true;
+            lockedBtn.title = "Cần tải & cài “Python 3.12 + ONNX Runtime” ở mục 1 trước.";
+
+            const jumpBtn = document.createElement("button");
+            jumpBtn.type = "button";
+            jumpBtn.className = "primary";
+            jumpBtn.textContent = "Cài Python ONNX trước ↑";
+            jumpBtn.disabled = settingsBusy;
+            jumpBtn.onclick = () => jumpToVoiceComponent(
+              comp.requires!,
+              `Vui lòng bấm “Tải & Cài” trên thẻ “Python 3.12 + ONNX Runtime” ở mục 1 trước, sau đó quay lại cài ${comp.name}.`,
+            );
+            actions.append(jumpBtn, lockedBtn);
+          } else {
+            const dlBtn = document.createElement("button");
+            dlBtn.type = "button";
+            dlBtn.className = comp.id === "python_onnx_runtime"
+              || comp.id === "vieneu_python"
+              || comp.id === "piper_vi_standalone"
+              || comp.id === "whisper_turbo_q5"
+              ? "primary"
+              : "secondary";
+            dlBtn.textContent = "Tải & Cài";
+            dlBtn.disabled = settingsBusy;
+            dlBtn.onclick = () => void action(async () => {
+              const statusEl = el("voice-download-status");
+              statusEl.textContent = `Đang chuẩn bị tải ${comp.name}…`;
+              const progress = new Channel<string>();
+              progress.onmessage = (text) => { statusEl.textContent = text; };
+              const [updated, msg] = await invoke<[Snapshot, string]>("download_voice_component", { component: comp.id, progress });
+              showState(updated, false);
+              syncVoiceDerivedUI(updated);
+              return msg;
+            }, "voice-download-status");
+            actions.append(dlBtn);
+          }
+
           if (comp.id === "vieneu_python") {
             const impBtn = document.createElement("button");
             impBtn.type = "button";
@@ -1892,25 +1956,20 @@ async function bootMainApp() {
                 : "Đã quét thư mục cục bộ nhưng chưa thấy gói VieNeu ONNX + Python.";
             }, "voice-download-status");
             actions.append(impBtn);
-          } else {
-            const dlBtn = document.createElement("button");
-            dlBtn.type = "button";
-            dlBtn.className = comp.id === "piper_vi_standalone" || comp.id === "whisper_turbo_q5" ? "primary" : "secondary";
-            dlBtn.textContent = "Tải & Cài";
-            dlBtn.disabled = settingsBusy;
-            dlBtn.onclick = () => void action(async () => {
-              const statusEl = el("voice-download-status");
-              statusEl.textContent = `Đang tải ${comp.name}…`;
-              const progress = new Channel<string>();
-              progress.onmessage = (text) => { statusEl.textContent = text; };
-              const [updated, msg] = await invoke<[Snapshot, string]>("download_voice_component", { component: comp.id, progress });
-              showState(updated, false);
-              syncVoiceDerivedUI(updated);
-              return msg;
-            }, "voice-download-status");
-            actions.append(dlBtn);
           }
         } else {
+          if (comp.requires && !comp.requires_ready) {
+            const jumpBtn = document.createElement("button");
+            jumpBtn.type = "button";
+            jumpBtn.className = "primary";
+            jumpBtn.textContent = "Đi tới cài Python ONNX ↑";
+            jumpBtn.disabled = settingsBusy;
+            jumpBtn.onclick = () => jumpToVoiceComponent(
+              comp.requires!,
+              `Hãy bấm “Tải & Cài” ở thẻ “Python 3.12 + ONNX Runtime” mục 1 để kích hoạt ${comp.name}.`,
+            );
+            actions.append(jumpBtn);
+          }
           if (comp.group === "stt_model" && !comp.active) {
             const useBtn = document.createElement("button");
             useBtn.type = "button";
@@ -1925,7 +1984,7 @@ async function bootMainApp() {
             }, "voice-download-status");
             actions.append(useBtn);
           }
-          if (comp.id !== "vieneu_python") {
+          if (!comp.requires || comp.requires_ready) {
             const reinstallBtn = document.createElement("button");
             reinstallBtn.type = "button";
             reinstallBtn.className = "secondary";

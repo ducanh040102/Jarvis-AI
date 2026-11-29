@@ -1734,6 +1734,8 @@ pub struct VoiceComponentView {
     pub removable: bool,
     pub note: String,
     pub path: Option<String>,
+    pub requires: Option<String>,
+    pub requires_ready: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -1741,6 +1743,7 @@ pub struct VoicePackSummary {
     pub stt_ready: bool,
     pub stt_runtime: String,
     pub active_stt_model: String,
+    pub python_onnx_ready: bool,
     pub python_tts_ready: bool,
     pub vieneu_ready: bool,
     pub piper_vi_ready: bool,
@@ -2098,7 +2101,96 @@ impl PythonTtsRuntime {
     }
 }
 
+fn has_nonempty_required_files(dir: &Path, specs: &[(&str, u64)]) -> bool {
+    dir.is_dir()
+        && specs.iter().all(|(fname, _)| {
+            let p = dir.join(fname);
+            p.is_file() && fs::metadata(&p).is_ok_and(|m| m.len() > 0)
+        })
+}
+
+fn dir_has_onnx_and_numpy(dir: &Path) -> bool {
+    dir.join("onnxruntime").is_dir() && dir.join("numpy").is_dir()
+}
+
+pub fn managed_python_onnx_runtime(root: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
+    let voice_dir = root.join("voice");
+    let python_exe = find_first_matching(&voice_dir.join("python"), "python.exe", 3)?;
+    let mut paths = Vec::new();
+    let mut has_deps = false;
+    for dep in ["py-deps", "vieneu-deps", "tts-deps"] {
+        let p = voice_dir.join(dep);
+        if p.is_dir() {
+            if dir_has_onnx_and_numpy(&p) {
+                has_deps = true;
+            }
+            paths.push(p);
+        }
+    }
+    has_deps.then_some((python_exe, paths))
+}
+
+pub fn is_managed_python_onnx_ready(root: &Path) -> bool {
+    managed_python_onnx_runtime(root).is_some()
+}
+
+pub fn managed_python_onnx_bytes(root: &Path) -> u64 {
+    let voice_dir = root.join("voice");
+    dir_size_bytes(&voice_dir.join("python"))
+        .saturating_add(dir_size_bytes(&voice_dir.join("py-deps")))
+        .saturating_add(dir_size_bytes(&voice_dir.join("tools")))
+}
+
+pub fn has_python_onnx_runtime(root: &Path) -> bool {
+    resolve_oww_python(root).is_some()
+}
+
+pub fn managed_vieneu_runtime(root: &Path) -> Option<PythonTtsRuntime> {
+    let voice_dir = root.join("voice");
+    let (python_exe, base_paths) = resolve_oww_python(root)?;
+    let deps_dir = voice_dir.join("vieneu-deps");
+    if !deps_dir.join("vieneu").is_dir() {
+        return None;
+    }
+    let onnx_dir = voice_dir.join("vieneu/onnx_int8");
+    if !has_nonempty_required_files(&onnx_dir, &VIENEU_ONNX_FILES) {
+        return None;
+    }
+    let codec_dir = voice_dir.join("vieneu/codec");
+    if !has_nonempty_required_files(&codec_dir, &MOSS_CODEC_FILES) {
+        return None;
+    }
+    let mut python_paths = vec![deps_dir];
+    for p in base_paths {
+        if !python_paths.contains(&p) {
+            python_paths.push(p);
+        }
+    }
+    Some(PythonTtsRuntime {
+        python_exe,
+        python_paths,
+        hf_home: None,
+        vieneu_onnx_dir: Some(onnx_dir),
+        vieneu_codec_dir: Some(codec_dir),
+        piper_vi: find_piper_standalone_model(root, "vi"),
+        piper_en: find_piper_standalone_model(root, "en"),
+    })
+}
+
+pub fn is_managed_vieneu_ready(root: &Path) -> bool {
+    managed_vieneu_runtime(root).is_some()
+}
+
+pub fn managed_vieneu_bytes(root: &Path) -> u64 {
+    let voice_dir = root.join("voice");
+    dir_size_bytes(&voice_dir.join("vieneu")).saturating_add(dir_size_bytes(&voice_dir.join("vieneu-deps")))
+}
+
 pub fn discover_vieneu_runtime(root: &Path) -> Option<PythonTtsRuntime> {
+    if let Some(managed) = managed_vieneu_runtime(root) {
+        return Some(managed);
+    }
+
     if let Some(pack) = load_pack(root) {
         if let Some(py) = pack.python_exe.filter(|p| p.is_file()) {
             let has_vieneu = pack
@@ -2183,20 +2275,17 @@ pub fn discover_vieneu_runtime(root: &Path) -> Option<PythonTtsRuntime> {
 }
 
 pub fn resolve_oww_python(root: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
+    if let Some(managed) = managed_python_onnx_runtime(root) {
+        return Some(managed);
+    }
     if let Some(pack) = load_pack(root) {
-        if let Some(py) = pack.python_exe.filter(|p| p.is_file()) {
+        let managed_py_dir = root.join("voice/python");
+        if let Some(py) = pack
+            .python_exe
+            .filter(|p| p.is_file() && !p.starts_with(&managed_py_dir))
+        {
             return Some((py, pack.python_paths));
         }
-    }
-    if let Some(managed_py) = find_first_matching(&root.join("voice/python"), "python.exe", 3) {
-        let mut paths = Vec::new();
-        for dep in ["vieneu-deps", "tts-deps"] {
-            let p = root.join("voice").join(dep);
-            if p.is_dir() {
-                paths.push(p);
-            }
-        }
-        return Some((managed_py, paths));
     }
     #[cfg(not(test))]
     {
@@ -2296,13 +2385,15 @@ pub fn voice_pack_summary(root: &Path, settings: &VoiceSettings) -> VoicePackSum
     let active_stt_model = resolve_active_stt_model_name(root, pack.as_ref(), settings);
     let piper = piper_standalone_status(root);
     let py_rt = discover_vieneu_runtime(root);
-    let python_tts_ready = py_rt.is_some()
+    let python_onnx_ready = has_python_onnx_runtime(root);
+    let python_tts_ready = python_onnx_ready
+        || py_rt.is_some()
         || pack
             .as_ref()
             .is_some_and(|p| p.python_exe.as_ref().is_some_and(|e| e.is_file()));
     let vieneu_ready = py_rt.as_ref().is_some_and(PythonTtsRuntime::has_vieneu);
     let oww_models_ready = resolve_oww_dir(root).is_some();
-    let oww_runnable = oww_models_ready && resolve_oww_python(root).is_some();
+    let oww_runnable = oww_models_ready && python_onnx_ready;
     let managed_voice_dir = root.join("voice");
     let imported_source = pack.as_ref().and_then(|p| {
         if p.whisper_server.starts_with(&managed_voice_dir)
@@ -2323,6 +2414,7 @@ pub fn voice_pack_summary(root: &Path, settings: &VoiceSettings) -> VoicePackSum
         stt_ready,
         stt_runtime,
         active_stt_model,
+        python_onnx_ready,
         python_tts_ready,
         vieneu_ready,
         piper_vi_ready: piper.has_vi,
@@ -2351,7 +2443,15 @@ pub fn voice_components(root: &Path, settings: &VoiceSettings) -> Vec<VoiceCompo
             .flatten()
     };
 
-    let mut out = Vec::with_capacity(8);
+    let py_rt = discover_vieneu_runtime(root);
+    let vieneu_installed = py_rt.as_ref().is_some_and(PythonTtsRuntime::has_vieneu);
+    let py_onnx_info = resolve_oww_python(root);
+    let py_onnx_ready = py_onnx_info.is_some();
+    let py_onnx_managed = is_managed_python_onnx_ready(root);
+    let oww_dir = resolve_oww_dir(root);
+    let oww_runnable = oww_dir.is_some() && py_onnx_ready;
+
+    let mut out = Vec::with_capacity(9);
     out.push(VoiceComponentView {
         id: "whisper_vulkan_gpu".into(),
         group: "stt_runtime".into(),
@@ -2370,6 +2470,37 @@ pub fn voice_components(root: &Path, settings: &VoiceSettings) -> Vec<VoiceCompo
             String::new()
         },
         path: vk_path,
+        requires: None,
+        requires_ready: true,
+    });
+    out.push(VoiceComponentView {
+        id: "python_onnx_runtime".into(),
+        group: "stt_runtime".into(),
+        name: "Python 3.12 + ONNX Runtime".into(),
+        subtitle: "Nền tảng dùng chung cho VieNeu-TTS & openWakeWord".into(),
+        description: "Môi trường Python 3.12 thu gọn kèm onnxruntime và numpy cài độc lập trong thư mục Jarvis. Cần tải gói này trước khi cài VieNeu-TTS hoặc openWakeWord.".into(),
+        size_label: "~55 MB".into(),
+        disk_bytes: if py_onnx_managed {
+            Some(managed_python_onnx_bytes(root))
+        } else {
+            None
+        },
+        filename: "python.exe".into(),
+        installed: py_onnx_ready,
+        active: py_onnx_ready && (vieneu_installed || oww_dir.is_some()),
+        removable: py_onnx_managed,
+        note: if py_onnx_ready && !py_onnx_managed {
+            "Đang dùng từ thư mục gói cục bộ ngoài".into()
+        } else {
+            String::new()
+        },
+        path: if py_onnx_managed {
+            Some(crate::resources::clean_display_path(&managed_voice.join("python")))
+        } else {
+            py_onnx_info.as_ref().map(|(p, _)| crate::resources::clean_display_path(p))
+        },
+        requires: None,
+        requires_ready: true,
     });
 
     let stt_specs = [
@@ -2432,12 +2563,13 @@ pub fn voice_components(root: &Path, settings: &VoiceSettings) -> Vec<VoiceCompo
             path: on_disk
                 .as_ref()
                 .map(|p| crate::resources::clean_display_path(p)),
+            requires: None,
+            requires_ready: true,
         });
     }
 
     let piper_dir = managed_voice.join("piper");
-    let py_rt = discover_vieneu_runtime(root);
-    let vieneu_installed = py_rt.as_ref().is_some_and(PythonTtsRuntime::has_vieneu);
+    let vieneu_managed = is_managed_vieneu_ready(root);
     let vieneu_active = vieneu_installed
         && settings.voice_vi != "Piper (Nhẹ)"
         && matches!(settings.tts_provider.as_str(), "auto" | "local_python");
@@ -2445,11 +2577,14 @@ pub fn voice_components(root: &Path, settings: &VoiceSettings) -> Vec<VoiceCompo
     out.push(VoiceComponentView {
         id: "vieneu_python".into(),
         group: "tts".into(),
-        name: "VieNeu-TTS v3 Turbo (Python cục bộ)".into(),
-        subtitle: "5 giọng Việt (Hải Đăng, Thiện Minh, Trúc Ly, Mai Anh, Thùy Dung)".into(),
-        description: "Bộ tổng hợp giọng nói tiếng Việt đa giọng đọc (Nam/Nữ) từ gói Python cục bộ.".into(),
-        size_label: "Gói cục bộ".into(),
-        disk_bytes: if vieneu_installed {
+        name: "VieNeu-TTS v3 Turbo (5 giọng Việt)".into(),
+        subtitle: "Hải Đăng, Thiện Minh (Nam) · Trúc Ly, Mai Anh, Thùy Dung (Nữ)".into(),
+        description: "Bộ tổng hợp giọng nói tiếng Việt đa giọng đọc (Nam/Nữ), chạy hoàn toàn trên máy."
+            .into(),
+        size_label: "~225 MB".into(),
+        disk_bytes: if vieneu_managed {
+            Some(managed_vieneu_bytes(root))
+        } else if vieneu_installed {
             vieneu_dir.map(|d| dir_size_bytes(d))
         } else {
             None
@@ -2457,17 +2592,27 @@ pub fn voice_components(root: &Path, settings: &VoiceSettings) -> Vec<VoiceCompo
         filename: "vieneu_prefill.onnx".into(),
         installed: vieneu_installed,
         active: vieneu_active,
-        removable: false,
-        note: if vieneu_installed {
-            String::new()
+        removable: vieneu_managed,
+        note: if vieneu_installed && !vieneu_managed {
+            "Đang dùng từ thư mục cục bộ ngoài (chỉ gỡ ở thư mục nguồn)".into()
+        } else if !vieneu_installed && !py_onnx_ready {
+            "Yêu cầu tải & cài “Python 3.12 + ONNX Runtime” ở mục 1 trước.".into()
+        } else if !vieneu_installed {
+            "Đã sẵn sàng Python ONNX — bấm “Tải & Cài” để tải model VieNeu (~225 MB).".into()
         } else {
-            "Chưa liên kết gói VieNeu Python — bấm “Tự nhận gói cục bộ” hoặc “Chọn thư mục gói” nếu bạn có thư mục .local.".into()
+            String::new()
         },
-        path: if vieneu_installed {
+        path: if vieneu_managed {
+            Some(crate::resources::clean_display_path(
+                &managed_voice.join("vieneu"),
+            ))
+        } else if vieneu_installed {
             vieneu_dir.map(|d| crate::resources::clean_display_path(d))
         } else {
             None
         },
+        requires: Some("python_onnx_runtime".into()),
+        requires_ready: py_onnx_ready,
     });
 
     let piper_vi_path = find_piper_standalone_model(root, "vi");
@@ -2505,6 +2650,8 @@ pub fn voice_components(root: &Path, settings: &VoiceSettings) -> Vec<VoiceCompo
         path: piper_vi_path
             .as_ref()
             .map(|p| crate::resources::clean_display_path(p)),
+        requires: None,
+        requires_ready: true,
     });
 
     let piper_en_path = find_piper_standalone_model(root, "en");
@@ -2539,10 +2686,10 @@ pub fn voice_components(root: &Path, settings: &VoiceSettings) -> Vec<VoiceCompo
         path: piper_en_path
             .as_ref()
             .map(|p| crate::resources::clean_display_path(p)),
+        requires: None,
+        requires_ready: true,
     });
 
-    let oww_dir = resolve_oww_dir(root);
-    let oww_runnable = oww_dir.is_some() && resolve_oww_python(root).is_some();
     let oww_managed = is_valid_oww_dir(&managed_voice.join("oww"));
     let oww_bytes = oww_managed.then(|| dir_size_bytes(&managed_voice.join("oww")));
     out.push(VoiceComponentView {
@@ -2564,13 +2711,17 @@ pub fn voice_components(root: &Path, settings: &VoiceSettings) -> Vec<VoiceCompo
         active: settings.wake_word && oww_runnable && settings.wake_engine != "whisper",
         removable: oww_managed,
         note: if oww_dir.is_some() && !oww_runnable {
-            "Cần nhập gói có Python + onnxruntime để kích hoạt OWW; chế độ Tự động vẫn dùng Whisper bình thường.".into()
+            "Đã có 3 tệp ONNX nhưng chưa cài “Python 3.12 + ONNX Runtime” ở mục 1 — chế độ Tự động tạm dùng Whisper.".into()
+        } else if oww_dir.is_none() && !py_onnx_ready {
+            "Yêu cầu tải & cài “Python 3.12 + ONNX Runtime” ở mục 1 trước.".into()
         } else {
             String::new()
         },
         path: oww_dir
             .as_ref()
             .map(|p| crate::resources::clean_display_path(p)),
+        requires: Some("python_onnx_runtime".into()),
+        requires_ready: py_onnx_ready,
     });
 
     out
@@ -2649,6 +2800,73 @@ pub fn remove_component(root: &Path, component: &str) -> Outcome<String> {
             fs::remove_dir_all(&oww_dir).map_err(|e| e.to_string())?;
         }
         return Ok("Đã gỡ bộ mô hình openWakeWord ONNX.".into());
+    }
+
+    if component == "python_onnx_runtime" {
+        let py_dir = voice_dir.join("python");
+        let py_deps = voice_dir.join("py-deps");
+        for sub in ["python", "py-deps", "tools", ".uv-cache", "uv-win-x64.zip"] {
+            let p = voice_dir.join(sub);
+            if p.is_dir() {
+                fs::remove_dir_all(&p).map_err(|e| e.to_string())?;
+            } else if p.is_file() {
+                let _ = fs::remove_file(&p);
+            }
+        }
+        if let Some(ref mut pack) = existing_pack {
+            let mut changed = false;
+            if pack.python_exe.as_ref().is_some_and(|p| p.starts_with(&py_dir)) {
+                pack.python_exe = None;
+                changed = true;
+            }
+            let prev_len = pack.python_paths.len();
+            pack.python_paths.retain(|p| !p.starts_with(&py_deps));
+            if pack.python_paths.len() != prev_len {
+                changed = true;
+            }
+            if changed {
+                let _ = crate::write_json(&pack_path, pack);
+            }
+        }
+        return Ok("Đã gỡ môi trường Python 3.12 + ONNX Runtime.".into());
+    }
+
+    if component == "vieneu_python" {
+        let deps_dir = voice_dir.join("vieneu-deps");
+        for sub in ["vieneu", "vieneu-deps"] {
+            let p = voice_dir.join(sub);
+            if p.is_dir() {
+                fs::remove_dir_all(&p).map_err(|e| e.to_string())?;
+            }
+        }
+        if let Some(ref mut pack) = existing_pack {
+            let mut changed = false;
+            if pack
+                .vieneu_onnx_dir
+                .as_ref()
+                .is_some_and(|p| p.starts_with(&voice_dir))
+            {
+                pack.vieneu_onnx_dir = None;
+                changed = true;
+            }
+            if pack
+                .vieneu_codec_dir
+                .as_ref()
+                .is_some_and(|p| p.starts_with(&voice_dir))
+            {
+                pack.vieneu_codec_dir = None;
+                changed = true;
+            }
+            let prev_len = pack.python_paths.len();
+            pack.python_paths.retain(|p| !p.starts_with(&deps_dir));
+            if pack.python_paths.len() != prev_len {
+                changed = true;
+            }
+            if changed {
+                let _ = crate::write_json(&pack_path, pack);
+            }
+        }
+        return Ok("Đã gỡ gói giọng đọc VieNeu-TTS v3 Turbo (giữ nguyên Python 3.12 + ONNX Runtime).".into());
     }
 
     if component == "piper_vi_standalone" || component == "piper_en_standalone" {
@@ -4164,6 +4382,27 @@ const PIPER_EN_MODEL_BASE: &str =
     "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium";
 const OWW_RELEASE_BASE: &str =
     "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1";
+const UV_WIN_X64_ZIP: &str =
+    "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip";
+const VIENEU_ONNX_BASE: &str =
+    "https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo/resolve/main/onnx_int8";
+const MOSS_CODEC_BASE: &str =
+    "https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX/resolve/main";
+const VIENEU_ONNX_FILES: [(&str, u64); 7] = [
+    ("config.json", 200),
+    ("tokenizer.json", 1_000),
+    ("vieneu_prefill.onnx", 100_000),
+    ("vieneu_decode_step.onnx", 100_000),
+    ("vieneu_acoustic_cached.onnx", 500_000),
+    ("vieneu_backbone_shared.data", 10_000_000),
+    ("vieneu_v3_heads.npz", 5_000_000),
+];
+const MOSS_CODEC_FILES: [(&str, u64); 4] = [
+    ("codec_browser_onnx_meta.json", 500),
+    ("moss_audio_tokenizer_decode_full.onnx", 100_000),
+    ("moss_audio_tokenizer_decode_step.onnx", 50_000),
+    ("moss_audio_tokenizer_decode_shared.data", 10_000_000),
+];
 
 async fn stream_download_file(
     url: &str,
@@ -4316,6 +4555,78 @@ async fn ensure_piper_runtime(voice_dir: &Path, status: &Channel<String>) -> Out
     Ok(piper_dir)
 }
 
+pub fn extract_uv_zip(zip_path: &Path, tools_dir: &Path) -> Outcome<PathBuf> {
+    fs::create_dir_all(tools_dir).map_err(|e| e.to_string())?;
+    let file = fs::File::open(zip_path).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let Some(name) = entry
+            .enclosed_name()
+            .and_then(|p| p.file_name().map(|n| n.to_owned()))
+        else {
+            continue;
+        };
+        if entry.is_file() && name.to_string_lossy().eq_ignore_ascii_case("uv.exe") {
+            let out_path = tools_dir.join("uv.exe");
+            let mut out = fs::File::create(&out_path).map_err(|e| e.to_string())?;
+            std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            return Ok(out_path);
+        }
+    }
+    Err("Không tìm thấy uv.exe trong gói đã tải.".into())
+}
+
+async fn ensure_uv_exe(voice_dir: &Path, status: &Channel<String>) -> Outcome<PathBuf> {
+    let local_uv = voice_dir.join("tools/uv.exe");
+    if local_uv.is_file() {
+        return Ok(local_uv);
+    }
+    let has_path_uv = tauri::async_runtime::spawn_blocking(|| {
+        Command::new("uv")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
+    .await
+    .unwrap_or(false);
+    if has_path_uv {
+        return Ok(PathBuf::from("uv"));
+    }
+
+    let zip_path = voice_dir.join("uv-win-x64.zip");
+    stream_download_file(
+        UV_WIN_X64_ZIP,
+        &zip_path,
+        status,
+        "trình cài đặt Python (uv.exe)",
+    )
+    .await?;
+    let _ = status.send("Đang giải nén uv.exe…".into());
+    let exe = extract_uv_zip(&zip_path, &voice_dir.join("tools"))?;
+    let _ = fs::remove_file(&zip_path);
+    Ok(exe)
+}
+
+fn format_cmd_tail(stderr: &[u8], stdout: &[u8]) -> String {
+    let raw_err = String::from_utf8_lossy(stderr);
+    let raw_out = String::from_utf8_lossy(stdout);
+    raw_err
+        .lines()
+        .chain(raw_out.lines())
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(200)
+        .collect()
+}
+
 pub async fn download_component(
     root: &Path,
     component: &str,
@@ -4324,7 +4635,282 @@ pub async fn download_component(
     let voice_dir = root.join("voice");
     fs::create_dir_all(&voice_dir).map_err(|e| e.to_string())?;
 
+    if component == "python_onnx_runtime" {
+        let _ = status.send("Bước 1/3: Đang chuẩn bị trình cài đặt Python (uv)…".into());
+        let uv_exe = ensure_uv_exe(&voice_dir, status).await?;
+
+        let py_dir = voice_dir.join("python");
+        let uv_cache = voice_dir.join(".uv-cache");
+        let python_exe = if let Some(existing) = find_first_matching(&py_dir, "python.exe", 3) {
+            existing
+        } else {
+            let _ = status.send(
+                "Bước 2/3: Đang tải Python 3.12 thu gọn vào thư mục Jarvis (~25 MB)…".into(),
+            );
+            fs::create_dir_all(&py_dir).map_err(|e| e.to_string())?;
+            let uv_run = uv_exe.clone();
+            let py_dir_run = py_dir.clone();
+            let cache_run = uv_cache.clone();
+            let out = tauri::async_runtime::spawn_blocking(move || {
+                Command::new(&uv_run)
+                    .args(["python", "install", "3.12", "--install-dir"])
+                    .arg(&py_dir_run)
+                    .args(["--no-bin", "--no-registry", "--no-config", "--cache-dir"])
+                    .arg(&cache_run)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("Không chạy được uv để tải Python 3.12: {e}"))?;
+            if !out.status.success() {
+                let _ = fs::remove_dir_all(&uv_cache);
+                let tail = format_cmd_tail(&out.stderr, &out.stdout);
+                return Err(format!("Tải Python 3.12 thất bại: {tail}"));
+            }
+            find_first_matching(&py_dir, "python.exe", 3)
+                .ok_or_else(|| "Không tìm thấy python.exe sau khi cài Python 3.12.".to_owned())?
+        };
+
+        let _ = status.send(
+            "Bước 3/3: Đang cài onnxruntime & numpy vào thư mục Jarvis…".into(),
+        );
+        let py_deps = voice_dir.join("py-deps");
+        fs::create_dir_all(&py_deps).map_err(|e| e.to_string())?;
+        let pip_res = {
+            let uv_run = uv_exe.clone();
+            let py_run = python_exe.clone();
+            let deps_run = py_deps.clone();
+            let cache_run = uv_cache.clone();
+            tauri::async_runtime::spawn_blocking(move || -> Outcome<()> {
+                let out = Command::new(&uv_run)
+                    .args(["pip", "install", "--no-config", "--cache-dir"])
+                    .arg(&cache_run)
+                    .arg("--python")
+                    .arg(&py_run)
+                    .arg("--target")
+                    .arg(&deps_run)
+                    .args(["--upgrade", "onnxruntime", "numpy"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .map_err(|e| format!("Không chạy được uv pip install: {e}"))?;
+                if !out.status.success() {
+                    let tail = format_cmd_tail(&out.stderr, &out.stdout);
+                    return Err(format!("Cài onnxruntime & numpy thất bại: {tail}"));
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        };
+        let _ = fs::remove_dir_all(&uv_cache);
+        pip_res?;
+
+        let verify_py = python_exe.clone();
+        let verify_deps = py_deps.clone();
+        let verify_out = tauri::async_runtime::spawn_blocking(move || {
+            Command::new(&verify_py)
+                .args(["-X", "utf8", "-c", "import numpy, onnxruntime; print('PY_ONNX_OK')"])
+                .env("PYTHONPATH", &verify_deps)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Không chạy được Python kiểm tra ONNX: {e}"))?;
+        let verify_stdout = String::from_utf8_lossy(&verify_out.stdout);
+        if !verify_out.status.success() || !verify_stdout.contains("PY_ONNX_OK") {
+            let tail = format_cmd_tail(&verify_out.stderr, &verify_out.stdout);
+            return Err(format!("Xác minh Python + ONNX Runtime thất bại: {tail}"));
+        }
+
+        if let Some(mut pack) = load_pack(root) {
+            pack.python_exe = Some(python_exe);
+            if !pack.python_paths.contains(&py_deps) {
+                pack.python_paths.push(py_deps);
+            }
+            let _ = crate::write_json(&voice_dir.join("pack.json"), &pack);
+        }
+
+        return Ok("Đã tải và cài xong Python 3.12 + ONNX Runtime (numpy). Giờ bạn có thể tải VieNeu-TTS hoặc openWakeWord.".into());
+    }
+
+    if component == "vieneu_python" {
+        let Some((python_exe, base_paths)) = resolve_oww_python(root) else {
+            return Err("Cần tải & cài “Python 3.12 + ONNX Runtime” ở mục 1 trước khi tải VieNeu-TTS v3 Turbo.".into());
+        };
+        let _ = status.send("Bước 1/4: Đang chuẩn bị trình cài đặt gói VieNeu…".into());
+        let uv_exe = ensure_uv_exe(&voice_dir, status).await?;
+
+        let _ = status.send(
+            "Bước 2/4: Đang cài thư viện VieNeu-TTS (sea-g2p, tokenizers, soundfile, soxr)…".into(),
+        );
+        let deps_dir = voice_dir.join("vieneu-deps");
+        let uv_cache = voice_dir.join(".uv-cache");
+        fs::create_dir_all(&deps_dir).map_err(|e| e.to_string())?;
+        let pip_res = {
+            let uv_run = uv_exe.clone();
+            let py_run = python_exe.clone();
+            let deps_run = deps_dir.clone();
+            let cache_run = uv_cache.clone();
+            tauri::async_runtime::spawn_blocking(move || -> Outcome<()> {
+                let step_a = Command::new(&uv_run)
+                    .args(["pip", "install", "--no-config", "--cache-dir"])
+                    .arg(&cache_run)
+                    .arg("--python")
+                    .arg(&py_run)
+                    .arg("--target")
+                    .arg(&deps_run)
+                    .args(["--no-deps", "--upgrade", "vieneu"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .map_err(|e| format!("Không chạy được uv pip install vieneu: {e}"))?;
+                if !step_a.status.success() {
+                    let tail = format_cmd_tail(&step_a.stderr, &step_a.stdout);
+                    return Err(format!("Cài gói vieneu thất bại: {tail}"));
+                }
+
+                let step_b = Command::new(&uv_run)
+                    .args(["pip", "install", "--no-config", "--cache-dir"])
+                    .arg(&cache_run)
+                    .arg("--python")
+                    .arg(&py_run)
+                    .arg("--target")
+                    .arg(&deps_run)
+                    .args([
+                        "--upgrade",
+                        "sea-g2p",
+                        "tokenizers",
+                        "soundfile",
+                        "soxr",
+                        "PyYAML",
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .map_err(|e| format!("Không cài được thư viện phụ thuộc VieNeu: {e}"))?;
+                if !step_b.status.success() {
+                    let tail = format_cmd_tail(&step_b.stderr, &step_b.stdout);
+                    return Err(format!("Cài thư viện sea-g2p / audio thất bại: {tail}"));
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        };
+        let _ = fs::remove_dir_all(&uv_cache);
+        pip_res?;
+
+        let onnx_dir = voice_dir.join("vieneu/onnx_int8");
+        let codec_dir = voice_dir.join("vieneu/codec");
+        fs::create_dir_all(&onnx_dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&codec_dir).map_err(|e| e.to_string())?;
+
+        let total_files = VIENEU_ONNX_FILES.len() + MOSS_CODEC_FILES.len();
+        let mut idx = 0usize;
+        for (fname, min_bytes) in VIENEU_ONNX_FILES {
+            idx += 1;
+            let dest = onnx_dir.join(fname);
+            if dest.is_file() && fs::metadata(&dest).is_ok_and(|m| m.len() >= min_bytes) {
+                continue;
+            }
+            let url = format!("{VIENEU_ONNX_BASE}/{fname}");
+            let label = format!("Bước 3/4 · VieNeu ({idx}/{total_files}): {fname}");
+            stream_download_file(&url, &dest, status, &label).await?;
+            let actual = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+            if actual < min_bytes {
+                let _ = fs::remove_file(&dest);
+                return Err(format!(
+                    "Tệp {fname} tải về bị thiếu dung lượng ({actual} bytes)."
+                ));
+            }
+        }
+        for (fname, min_bytes) in MOSS_CODEC_FILES {
+            idx += 1;
+            let dest = codec_dir.join(fname);
+            if dest.is_file() && fs::metadata(&dest).is_ok_and(|m| m.len() >= min_bytes) {
+                continue;
+            }
+            let url = format!("{MOSS_CODEC_BASE}/{fname}");
+            let label = format!("Bước 3/4 · Codec ({idx}/{total_files}): {fname}");
+            stream_download_file(&url, &dest, status, &label).await?;
+            let actual = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+            if actual < min_bytes {
+                let _ = fs::remove_file(&dest);
+                return Err(format!(
+                    "Tệp {fname} tải về bị thiếu dung lượng ({actual} bytes)."
+                ));
+            }
+        }
+
+        let _ = status.send("Bước 4/4: Đang xác minh gói giọng nói VieNeu-TTS v3 Turbo…".into());
+        fs::write(voice_dir.join("tts_worker.py"), TTS_WORKER_SCRIPT)
+            .map_err(|e| e.to_string())?;
+        let mut combined_paths = vec![deps_dir.clone()];
+        for p in base_paths {
+            if !combined_paths.contains(&p) {
+                combined_paths.push(p);
+            }
+        }
+        let py_path_joined = combined_paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(";");
+        let verify_py = python_exe.clone();
+        let verify_out = tauri::async_runtime::spawn_blocking(move || {
+            Command::new(&verify_py)
+                .args([
+                    "-X",
+                    "utf8",
+                    "-c",
+                    "import numpy, onnxruntime, tokenizers, sea_g2p; from vieneu.v3turbo import V3TurboVieNeuTTS; print('VIENEU_OK')",
+                ])
+                .env("PYTHONPATH", &py_path_joined)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Không chạy được Python kiểm tra VieNeu: {e}"))?;
+        let verify_stdout = String::from_utf8_lossy(&verify_out.stdout);
+        if !verify_out.status.success() || !verify_stdout.contains("VIENEU_OK") {
+            let tail = format_cmd_tail(&verify_out.stderr, &verify_out.stdout);
+            return Err(format!("Xác minh VieNeu-TTS thất bại: {tail}"));
+        }
+
+        if let Some(mut pack) = load_pack(root) {
+            pack.python_exe = Some(python_exe);
+            pack.python_paths = combined_paths;
+            pack.vieneu_onnx_dir = Some(onnx_dir);
+            pack.vieneu_codec_dir = Some(codec_dir);
+            let _ = crate::write_json(&voice_dir.join("pack.json"), &pack);
+        }
+
+        return Ok("Đã tải và cài xong VieNeu-TTS v3 Turbo (5 giọng Việt Nam/Nữ: Hải Đăng, Thiện Minh, Trúc Ly, Mai Anh, Thùy Dung).".into());
+    }
+
     if component == "openwakeword" {
+        if !has_python_onnx_runtime(root) {
+            return Err("Cần tải & cài “Python 3.12 + ONNX Runtime” ở mục 1 trước khi tải openWakeWord ONNX.".into());
+        }
         let oww_dir = voice_dir.join("oww");
         fs::create_dir_all(&oww_dir).map_err(|e| e.to_string())?;
         for fname in [

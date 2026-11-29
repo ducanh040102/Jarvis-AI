@@ -457,29 +457,83 @@ pub fn collect_downloaded_resources(root: &Path, settings: &Settings) -> Downloa
         });
     }
 
+    if let Some((py_exe, _)) = voice::resolve_oww_python(root) {
+        let managed = voice::is_managed_python_onnx_ready(root);
+        items.push(DownloadedResourceItem {
+            id: "runtime_python_onnx".into(),
+            category: "voice_runtime".into(),
+            name: "Python 3.12 + ONNX Runtime (numpy)".into(),
+            detail: if managed {
+                "Nền tảng dùng chung cho VieNeu-TTS & openWakeWord".into()
+            } else {
+                "Nguồn Python cục bộ ngoài".into()
+            },
+            path: if managed {
+                clean_display_path(&voice_dir.join("python"))
+            } else {
+                clean_display_path(&py_exe)
+            },
+            is_dir: managed,
+            size_bytes: if managed {
+                voice::managed_python_onnx_bytes(root)
+            } else {
+                0
+            },
+            active: voice_summary.vieneu_ready || voice_summary.oww_runnable,
+            managed,
+            removable: managed,
+            remove_kind: if managed {
+                "voice_component".into()
+            } else {
+                String::new()
+            },
+            remove_target: if managed {
+                "python_onnx_runtime".into()
+            } else {
+                String::new()
+            },
+        });
+    }
+
     if let Some(rt) = voice::discover_vieneu_runtime(root) {
         if rt.has_vieneu() {
             if let Some(onnx_dir) = rt.vieneu_onnx_dir {
-                let managed = onnx_dir.starts_with(root);
+                let managed = voice::is_managed_vieneu_ready(root);
                 let active = settings.voice.voice_vi != "Piper (Nhẹ)"
                     && matches!(settings.voice.tts_provider.as_str(), "auto" | "local_python");
                 items.push(DownloadedResourceItem {
                     id: "tts_vieneu_python".into(),
                     category: "tts".into(),
-                    name: "VieNeu-TTS v3 Turbo (ONNX · 5 giọng Việt)".into(),
+                    name: "VieNeu-TTS v3 Turbo (5 giọng Việt)".into(),
                     detail: if managed {
-                        "Gói Python cục bộ (Hải Đăng, Thiện Minh, Trúc Ly, Mai Anh, Thùy Dung)".into()
+                        "Python 3.12 + thư viện + model ONNX (Hải Đăng, Thiện Minh, Trúc Ly, Mai Anh, Thùy Dung)".into()
                     } else {
                         "Nguồn Python cục bộ phát hiện từ thư mục ngoài".into()
                     },
-                    path: clean_display_path(&onnx_dir),
+                    path: if managed {
+                        clean_display_path(&voice_dir.join("vieneu"))
+                    } else {
+                        clean_display_path(&onnx_dir)
+                    },
                     is_dir: true,
-                    size_bytes: voice::dir_size_bytes(&onnx_dir),
+                    size_bytes: if managed {
+                        voice::managed_vieneu_bytes(root)
+                    } else {
+                        voice::dir_size_bytes(&onnx_dir)
+                    },
                     active,
                     managed,
-                    removable: false,
-                    remove_kind: String::new(),
-                    remove_target: String::new(),
+                    removable: managed,
+                    remove_kind: if managed {
+                        "voice_component".into()
+                    } else {
+                        String::new()
+                    },
+                    remove_target: if managed {
+                        "vieneu_python".into()
+                    } else {
+                        String::new()
+                    },
                 });
             }
         }

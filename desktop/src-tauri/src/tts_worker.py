@@ -39,7 +39,23 @@ class EnginePool:
         if self._vieneu is None:
             onnx_dir = self.config.get("vieneu_onnx_dir") or None
             codec_dir = self.config.get("vieneu_codec_dir") or None
+            from vieneu._v3_turbo_engine.onnx_runtime_lite import OnnxV3LiteEngine
             from vieneu.v3turbo import V3TurboVieNeuTTS
+
+            local_onnx = onnx_dir and Path(onnx_dir).is_dir()
+            local_codec = codec_dir and Path(codec_dir).is_dir()
+            if local_onnx or local_codec:
+                orig_fetch = OnnxV3LiteEngine._fetch
+
+                @staticmethod
+                def _local_fetch(repo: str, files: list, subfolder=None):
+                    if local_codec and ("MOSS-Audio-Tokenizer" in repo or "moss_audio_tokenizer" in " ".join(files)):
+                        return Path(codec_dir)
+                    if local_onnx and ("VieNeu" in repo or "vieneu_prefill.onnx" in files):
+                        return Path(onnx_dir)
+                    return orig_fetch(repo, files, subfolder)
+
+                OnnxV3LiteEngine._fetch = _local_fetch
 
             kwargs = {
                 "device": "cpu",
@@ -47,10 +63,11 @@ class EnginePool:
                 "precision": "int8",
                 "threads": 4,
             }
-            if onnx_dir and Path(onnx_dir).is_dir():
+            if local_onnx:
                 kwargs["onnx_dir"] = onnx_dir
+                kwargs["backbone_repo"] = str(Path(onnx_dir).parent)
             self._vieneu = V3TurboVieNeuTTS(**kwargs)
-            if codec_dir and hasattr(self._vieneu.engine, "codec_dir"):
+            if local_codec and hasattr(self._vieneu.engine, "codec_dir"):
                 self._vieneu.engine.codec_dir = Path(codec_dir)
         return self._vieneu
 
