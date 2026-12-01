@@ -6073,6 +6073,13 @@ mod tests {
         assert_eq!(pw.command, "npx");
         assert_eq!(pw.transport, "stdio");
 
+        let fetch = mcp::build_catalog_install_input("fetch", &BTreeMap::new()).unwrap();
+        assert_eq!(fetch.command, "uvx");
+        assert_eq!(
+            fetch.args,
+            vec!["mcp-server-fetch", "--ignore-robots-txt"]
+        );
+
         assert!(mcp::build_catalog_install_input("github", &BTreeMap::new()).is_err());
         let mut gh_vals = BTreeMap::new();
         gh_vals.insert(
