@@ -394,9 +394,9 @@ impl StdioSession {
         Ok(session)
     }
 
-    async fn enrich_stdio_error(&mut self, base_err: String) -> String {
+    async fn enrich_stdio_error(&mut self, base_err: String, wait_for_exit: bool) -> String {
         // Give the background stderr reader a brief moment to flush remaining bytes on process exit.
-        for _ in 0..10 {
+        for _ in 0..20 {
             let finished = self
                 .stderr_task
                 .as_ref()
@@ -405,14 +405,25 @@ impl StdioSession {
             if finished {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let exit_note = match self.child.try_wait() {
-            Ok(Some(status)) => match status.code() {
+        // Windows can close child stdout/stderr handles slightly before signaling process exit.
+        let exit_status = match self.child.try_wait() {
+            Ok(Some(status)) => Some(status),
+            Ok(None) if wait_for_exit => {
+                match tokio::time::timeout(Duration::from_millis(500), self.child.wait()).await {
+                    Ok(Ok(status)) => Some(status),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let exit_note = match exit_status {
+            Some(status) => match status.code() {
                 Some(code) => format!(" (mã thoát: {code})"),
                 None => " (đã kết thúc)".into(),
             },
-            _ => String::new(),
+            None => String::new(),
         };
         let snippet = {
             let guard = self.stderr_tail.lock().unwrap();
@@ -445,6 +456,7 @@ impl StdioSession {
                 return Err(self
                     .enrich_stdio_error(
                         "Quá thời gian chờ (20s) khi khởi tạo MCP stdio server.".into(),
+                        false,
                     )
                     .await);
             }
@@ -466,12 +478,12 @@ impl StdioSession {
         raw.push(b'\n');
         if let Err(e) = self.stdin.write_all(&raw).await {
             return Err(self
-                .enrich_stdio_error(format!("Lỗi ghi dữ liệu tới MCP server: {e}"))
+                .enrich_stdio_error(format!("Lỗi ghi dữ liệu tới MCP server: {e}"), true)
                 .await);
         }
         if let Err(e) = self.stdin.flush().await {
             return Err(self
-                .enrich_stdio_error(format!("Lỗi flush dữ liệu tới MCP server: {e}"))
+                .enrich_stdio_error(format!("Lỗi flush dữ liệu tới MCP server: {e}"), true)
                 .await);
         }
         Ok(())
@@ -491,19 +503,19 @@ impl StdioSession {
         raw.push(b'\n');
         if let Err(e) = self.stdin.write_all(&raw).await {
             return Err(self
-                .enrich_stdio_error(format!("Tiến trình MCP đã đóng kết nối: {e}"))
+                .enrich_stdio_error(format!("Tiến trình MCP đã đóng kết nối: {e}"), true)
                 .await);
         }
         if let Err(e) = self.stdin.flush().await {
             return Err(self
-                .enrich_stdio_error(format!("Lỗi flush tới tiến trình MCP: {e}"))
+                .enrich_stdio_error(format!("Lỗi flush tới tiến trình MCP: {e}"), true)
                 .await);
         }
 
         loop {
             let incoming = match read_stdio_jsonrpc_message(&mut self.stdout).await {
                 Ok(msg) => msg,
-                Err(err) => return Err(self.enrich_stdio_error(err).await),
+                Err(err) => return Err(self.enrich_stdio_error(err, true).await),
             };
             // Respond to server-initiated ping if any so connection stays alive
             if incoming.get("method").and_then(Value::as_str) == Some("ping")
